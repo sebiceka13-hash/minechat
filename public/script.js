@@ -476,6 +476,10 @@ function conversationsForStorage() {
 }
 
 function saveChats() {
+  if (authSession && authSession.user) {
+    scheduleServerSync();
+    return true;
+  }
   try {
     scopedSet("minechat_chats", JSON.stringify(conversationsForStorage()));
     storageWarned = false;
@@ -546,6 +550,93 @@ function saveImageHistory() {
   } catch {
     return false;
   }
+}
+
+/* ---------- SERVER CHAT HISTORY (authenticated users) ---------- */
+
+let serverSyncRunning = false;
+let serverSyncQueued = false;
+let serverSyncErrorAt = 0;
+let serverHistoryReady = false;
+let serverHistoryLoading = false;
+let serverHistoryPromise = null;
+
+function touchChat(chat) {
+  if (chat && typeof chat === "object") chat.updatedAt = Date.now();
+}
+
+function serverSyncPayload() {
+  return conversationsForStorage().map((chat) => ({
+    id: chat.id,
+    title: chat.title || "Bisedë e re",
+    projectId: chat.projectId || null,
+    createdAt: Number.isFinite(Number(chat.createdAt)) ? Number(chat.createdAt) : Date.now(),
+    updatedAt: Number.isFinite(Number(chat.updatedAt)) ? Number(chat.updatedAt) : Date.now(),
+    messages: Array.isArray(chat.messages)
+      ? chat.messages.filter((message) => message && typeof message === "object").map((message) => ({ ...message }))
+      : []
+  }));
+}
+
+function scheduleServerSync() {
+  if (!authSession || !authSession.user) return;
+  // Never overwrite server history with an empty or incomplete local list
+  // while the account's saved chats are still loading or failed to load.
+  if (!serverHistoryReady) return;
+  serverSyncQueued = true;
+  if (serverSyncRunning) return;
+  serverSyncRunning = true;
+  (async () => {
+    while (serverSyncQueued) {
+      serverSyncQueued = false;
+      const chats = serverSyncPayload();
+      try {
+        const response = await apiFetch("/api/chats/sync", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          credentials: "include",
+          body: JSON.stringify({ chats })
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      } catch (error) {
+        console.warn("[Bio Chat] Chat sync failed:", error?.message || error);
+        const nowTs = Date.now();
+        if (!serverSyncErrorAt || nowTs - serverSyncErrorAt > 15000) {
+          serverSyncErrorAt = nowTs;
+          showToast("Biseda nuk u ruajt në server. Provo përsëri.", "error", 3600);
+        }
+      }
+    }
+    serverSyncRunning = false;
+  })();
+}
+
+async function loadServerChats(options = {}) {
+  const allowLocalMigration = options.allowLocalMigration === true;
+  const localChats = allowLocalMigration ? conversations.slice() : [];
+  const response = await apiFetch("/api/chats", {
+    headers: { Accept: "application/json" },
+    cache: "no-store",
+    credentials: "include"
+  });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const data = await response.json();
+  const serverChats = normalizeConversations(data.chats || []);
+  if (serverChats.length) {
+    conversations = serverChats;
+  } else if (localChats.length) {
+    // First sign-in after upgrading from device-only history: upload the
+    // account's previously saved local chats into the server database once.
+    conversations = localChats;
+    serverHistoryReady = true;
+    currentChat = null;
+    scheduleServerSync();
+    return;
+  } else {
+    conversations = [];
+  }
+  currentChat = null;
+  serverHistoryReady = true;
 }
 
 function projectName(id) {
@@ -1007,7 +1098,10 @@ function renameChat(id, item) {
     if (done) return;
     done = true;
     const nextTitle = renameInput.value.trim();
-    if (save && nextTitle) chat.title = nextTitle;
+    if (save && nextTitle) {
+      chat.title = nextTitle;
+      touchChat(chat);
+    }
     saveChats();
     renderHistory();
   }
@@ -1032,7 +1126,7 @@ function confirmDeleteChat(id) {
 
   openModal({
     title: "Fshij bisedën?",
-    content: `Biseda "${chat.title || "Bisedë"}" do të fshihet përgjithmonë nga kjo pajisje.`,
+    content: `Biseda "${chat.title || "Bisedë"}" do të fshihet përgjithmonë. Për përdoruesit e identifikuar fshihet edhe nga serveri. Ky veprim nuk mund të kthehet.`,
     actions: [
       { label: "Anulo", onClick: closeModal },
       {
@@ -1494,11 +1588,14 @@ function getCurrentChat() {
 
 function createChat(firstMessage) {
   const titleSource = String(firstMessage || "").replace(/\s+/g, " ").trim();
+  const created = Date.now();
   const chat = {
-    id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    id: `${created}-${Math.random().toString(36).slice(2, 8)}`,
     title: titleSource.slice(0, 42) || "Bisedë e re",
     messages: [],
-    projectId: activeProjectId || null
+    projectId: activeProjectId || null,
+    createdAt: created,
+    updatedAt: created
   };
 
   conversations.unshift(chat);
@@ -1645,6 +1742,7 @@ async function requestAssistantReply(chat, options = {}) {
         .filter((source) => source && typeof source.url === "string" && safeUrl(source.url) !== "#")
         .map((source) => ({ url: source.url, title: source.title || source.url }));
     }
+    touchChat(chat);
     chat.messages.push(message);
     appendMessageElement(message, chat, chat.messages.length - 1);
     saveChats();
@@ -1659,6 +1757,7 @@ async function requestAssistantReply(chat, options = {}) {
       : aborted
         ? { role: "assistant", content: "Përgjigjja u ndalua.", stopped: true }
         : { role: "assistant", content: `Gabim: ${friendlyError(error)}`, error: true };
+    touchChat(chat);
     chat.messages.push(message);
     appendMessageElement(message, chat, chat.messages.length - 1);
     saveChats();
@@ -1698,6 +1797,7 @@ async function sendMessage(text, attachedImage = null, attachedDocument = null) 
     userMessage.documentAttached = true;
     userMessage.documentName = attachedDocument.name || "dokument";
   }
+  touchChat(chat);
   chat.messages.push(userMessage);
   welcome.style.display = "none";
   appendMessageElement(userMessage, chat, chat.messages.length - 1, {
@@ -1731,19 +1831,33 @@ async function sendImageRequest(prompt, editImage = null) {
   if (!chat) chat = createChat(cleanPrompt);
 
   const userMessage = { role: "user", content: cleanPrompt };
-  if (editImage && editImage.dataUrl) {
-    const originalId = newMediaId();
-    await mediaPut(originalId, editImage.dataUrl);
-    userMessage.imageAttached = true;
-    userMessage.imageName = editImage.name || "image";
-    userMessage.userImage = { id: originalId, url: editImage.dataUrl, mime: editImage.mime || "" };
+  let editPayload = editImage || null;
+  if (editImage && !editImage.mediaId && editImage.dataUrl) {
+    try {
+      const uploaded = await uploadMediaDataUrl(editImage.dataUrl, editImage.mime, editImage.name);
+      editPayload = { ...editImage, mediaId: uploaded.id, url: uploaded.url, mime: uploaded.mime };
+    } catch (error) {
+      console.warn("[Bio Chat] Edit image upload failed, using inline data:", error?.message || error);
+    }
   }
+  if (editPayload) {
+    userMessage.imageAttached = true;
+    userMessage.imageName = editPayload.name || "image";
+    if (editPayload.mediaId && editPayload.url) {
+      userMessage.userImage = { id: editPayload.mediaId, url: editPayload.url, mime: editPayload.mime || "" };
+    } else if (editPayload.dataUrl) {
+      const originalId = newMediaId();
+      await mediaPut(originalId, editPayload.dataUrl);
+      userMessage.userImage = { id: originalId, url: editPayload.dataUrl, mime: editPayload.mime || "" };
+    }
+  }
+  touchChat(chat);
   chat.messages.push(userMessage);
   appendMessageElement(userMessage, chat, chat.messages.length - 1);
   saveChats();
   scrollToBottom(true);
 
-  await requestImageGeneration(chat, cleanPrompt, editImage ? "Po editoj imazhin..." : "Po gjeneroj imazhin...", { editImage });
+  await requestImageGeneration(chat, cleanPrompt, editImage ? "Po editoj imazhin..." : "Po gjeneroj imazhin...", { editImage: editPayload });
 }
 
 async function requestImageGeneration(chat, prompt, loadingText = "Po gjeneroj imazhin...", options = {}) {
@@ -1772,8 +1886,8 @@ async function requestImageGeneration(chat, prompt, loadingText = "Po gjeneroj i
 
     const savedImages = [];
     for (const item of data.images) {
-      const id = newMediaId();
-      await mediaPut(id, item.url);
+      const id = item.id || newMediaId();
+      if (!item.id || !/^\/api\/media\//i.test(item.url || "")) await mediaPut(id, item.url);
       savedImages.push({
         id,
         url: item.url,
@@ -1795,6 +1909,7 @@ async function requestImageGeneration(chat, prompt, loadingText = "Po gjeneroj i
       imageFormat: data.format || requestOptions.format
     };
     if (data.edited || requestOptions.editImage) message.edited = true;
+    touchChat(chat);
     chat.messages.push(message);
     appendMessageElement(message, chat, chat.messages.length - 1);
     for (const img of savedImages) {
@@ -1820,6 +1935,7 @@ async function requestImageGeneration(chat, prompt, loadingText = "Po gjeneroj i
       : aborted
         ? { role: "assistant", content: requestOptions.editImage ? "Editimi i imazhit u ndalua." : "Gjenerimi i imazhit u ndalua.", stopped: true }
         : { role: "assistant", content: `Gabim: ${friendlyError(error)}`, error: true };
+    touchChat(chat);
     chat.messages.push(message);
     appendMessageElement(message, chat, chat.messages.length - 1);
     saveChats();
@@ -1873,7 +1989,9 @@ async function regenerateResponse() {
     if (last.edited && prevUser.userImage) {
       const url = prevUser.userImage.url || (prevUser.userImage.id ? await mediaGet(prevUser.userImage.id) : "");
       if (url) {
-        editImage = { dataUrl: url, mime: prevUser.userImage.mime || "image/png", name: prevUser.imageName || "image" };
+        editImage = /^\/api\/media\//i.test(url) && prevUser.userImage.id
+          ? { mediaId: prevUser.userImage.id, url, mime: prevUser.userImage.mime || "image/png", name: prevUser.imageName || "image" }
+          : { dataUrl: url, mime: prevUser.userImage.mime || "image/png", name: prevUser.imageName || "image" };
         opts.count = 1;
       }
     }
@@ -1901,9 +2019,13 @@ async function callImageApi(prompt, options = {}, signal) {
   if (opts.outputCompression !== undefined) body.outputCompression = opts.outputCompression;
   if (opts.background) body.background = opts.background;
   let endpoint = "/api/image";
-  if (opts.image && opts.image.dataUrl) {
+  // Chat/Studio callers pass the source image as `editImage`; other callers
+  // may pass it as `image`. Support both so editing always hits /api/image/edit.
+  const editSource = opts.image || opts.editImage || null;
+  if (editSource && (editSource.mediaId || editSource.dataUrl)) {
     endpoint = "/api/image/edit";
-    body.image = { dataUrl: opts.image.dataUrl, mime: opts.image.mime || "", name: opts.image.name || "image" };
+    if (editSource.mediaId) body.imageId = editSource.mediaId;
+    else body.image = { dataUrl: editSource.dataUrl, mime: editSource.mime || "", name: editSource.name || "image" };
   }
   const response = await apiFetch(endpoint, {
     method: "POST",
@@ -1920,10 +2042,11 @@ async function callImageApi(prompt, options = {}, signal) {
   if (!response.ok) throw new Error(data.error || `Gabim serveri (${response.status}).`);
   const rawImages = Array.isArray(data.images) && data.images.length
     ? data.images
-    : (typeof data.url === "string" && data.url ? [{ url: data.url, revisedPrompt: data.revisedPrompt || "" }] : []);
+    : (typeof data.url === "string" && data.url ? [{ id: data.id || "", url: data.url, revisedPrompt: data.revisedPrompt || "" }] : []);
   const images = rawImages
     .filter((item) => item && typeof item.url === "string" && item.url)
     .map((item) => ({
+      id: typeof item.id === "string" ? item.id : "",
       url: item.url,
       revisedPrompt: typeof item.revisedPrompt === "string" ? item.revisedPrompt : ""
     }));
@@ -1946,7 +2069,7 @@ async function callImageApi(prompt, options = {}, signal) {
 async function addImageHistory({ prompt, url, size, quality, format, revisedPrompt, id }) {
   const mediaId = id || newMediaId();
   const effectiveUrl = url || (id ? await mediaGet(id) : "");
-  if (effectiveUrl) await mediaPut(mediaId, effectiveUrl);
+  if (effectiveUrl && /^data:/i.test(effectiveUrl)) await mediaPut(mediaId, effectiveUrl);
   const entry = {
     id: mediaId,
     prompt: String(prompt || ""),
@@ -2309,8 +2432,8 @@ async function studioGenerate(promptOverride, sizeOverride) {
     if (!studio || studio.abort !== controller) return;
     const savedImages = [];
     for (const item of data.images) {
-      const id = newMediaId();
-      await mediaPut(id, item.url);
+      const id = item.id || newMediaId();
+      if (!item.id || !/^\/api\/media\//i.test(item.url || "")) await mediaPut(id, item.url);
       savedImages.push({ id, url: item.url, revisedPrompt: item.revisedPrompt || "", format: data.format || format });
     }
     if (!savedImages.length) throw new Error("Imazhi nuk u kthye nga serveri.");
@@ -3285,7 +3408,7 @@ function setPendingImage(image) {
     syncSendState();
     return;
   }
-  pendingImagePreview.src = image.dataUrl;
+  pendingImagePreview.src = image.url || image.dataUrl || "";
   pendingImageName.textContent = image.name || "image";
   pendingImageWrap.hidden = false;
   syncSendState();
@@ -3332,17 +3455,37 @@ function getImagePrefs() {
   return { size, quality, format, count };
 }
 
+async function uploadMediaDataUrl(dataUrl, mime, name) {
+  const response = await apiFetch("/api/media", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    credentials: "include",
+    body: JSON.stringify({ dataUrl, mime: mime || "", name: name || "image" })
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data.url) throw new Error(data.error || "Ngarkimi i imazhit dështoi.");
+  return { id: data.id || "", url: data.url, mime: data.mime || mime || "image/png", size: data.size || 0 };
+}
+
 async function beginImageEdit(item) {
   if (!item) return;
-  const url = item.url || (item.id ? await mediaGet(item.id) : "");
-  if (!url) {
-    showToast("Imazhi nuk u gjet për editim.", "error", 3200);
-    return;
+  let mime = "image/png";
+  let pending = null;
+  if (item.url && /^\/api\/media\//i.test(item.url) && item.id) {
+    mime = item.format === "webp" ? "image/webp" : item.format === "jpeg" ? "image/jpeg" : "image/png";
+    pending = { mediaId: item.id, url: item.url, mime, name: `edit-${Date.now()}.${mime === "image/jpeg" ? "jpg" : mime === "image/webp" ? "webp" : "png"}` };
+  } else {
+    const url = item.url || (item.id ? await mediaGet(item.id) : "");
+    if (!url) {
+      showToast("Imazhi nuk u gjet për editim.", "error", 3200);
+      return;
+    }
+    const mimeMatch = String(url).match(/^data:(image\/[a-z0-9.+-]+)[;,]/i);
+    mime = mimeMatch ? mimeMatch[1].toLowerCase() : "image/png";
+    const ext = mime === "image/jpeg" ? "jpg" : mime === "image/webp" ? "webp" : "png";
+    pending = { dataUrl: url, mime, name: `edit-${Date.now()}.${ext}` };
   }
-  const mimeMatch = String(url).match(/^data:(image\/[a-z0-9.+-]+)[;,]/i);
-  const mime = mimeMatch ? mimeMatch[1].toLowerCase() : "image/png";
-  const ext = mime === "image/jpeg" ? "jpg" : mime === "image/webp" ? "webp" : "png";
-  setPendingImage({ dataUrl: url, mime, name: `edit-${Date.now()}.${ext}` });
+  setPendingImage(pending);
   setImageMode(true);
   input.focus();
   showToast("Imazhi u vendos për editim. Shkruaj çfarë të ndryshohet dhe dërgo.", "info", 3600);
@@ -4192,6 +4335,7 @@ async function handleGoogleCredential(response) {
     await loadAuthSession();
     if (authSession.user) {
       showToast(`U identifikove si ${displayNameFor(authSession.user)}.`, "success", 3200);
+      await resumePendingDraftAfterAuth();
     } else {
       showToast("Identifikimi u kthye nga Google, por sesioni nuk u ruajt në këtë shfletues. Kontrollo cookies dhe provo përsëri.", "error", 4200);
     }
@@ -4246,19 +4390,22 @@ async function setupGoogleGisButton(slot, fallbackButton, info) {
   }
 }
 
-function openAuthModal() {
+function openAuthModal(options = {}) {
   if (window.innerWidth <= 780) closeSidebar();
+  const gate = options && options.gate === true;
   const wrapper = el("div", { class: "auth-panel" });
 
   const logo = el("div", { class: "auth-logo", "aria-hidden": "true" });
   logo.innerHTML = `<span class="brand-mark">${BIO_LOGO_SVG}</span><span class="auth-logo-name">Bio Chat</span>`;
   wrapper.appendChild(logo);
-  wrapper.appendChild(el("p", { class: "auth-sub", text: "Identifikohu për t'i lidhur bisedat me llogarinë tënde. Bisedat e vizitorit mbeten të ndara dhe nuk kalojnë automatikisht në llogari." }));
+  wrapper.appendChild(el("p", {
+    class: "auth-sub",
+    text: gate
+      ? "Për të dërguar mesazhin te AI, identifikohu me Google ose Apple. Mund ta mbyllësh këtë dritare dhe të vazhdosh shfletimin; mesazhi yt mbetet në fushë."
+      : "Identifikohu për t'i lidhur bisedat me llogarinë tënde. Bisedat e vizitorit mbeten të ndara dhe nuk kalojnë automatikisht në llogari."
+  }));
 
   const googleInfo = authSession.providers && authSession.providers.google;
-  const appleInfo = authSession.providers && authSession.providers.apple;
-  // Apple Sign-In is shown only when real Apple credentials are configured.
-  const appleReady = !!(appleInfo && appleInfo.configured);
   // Prefer the standard OAuth 2.0 Web Client redirect flow when both
   // GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are configured on the server.
   const googleRedirectReady = !!(googleInfo && googleInfo.configured && googleInfo.redirectConfigured);
@@ -4274,17 +4421,14 @@ function openAuthModal() {
   if (googleGisReady) wrapper.appendChild(googleSlot);
   wrapper.appendChild(googleButton);
 
-  if (appleReady) {
-    const appleButton = el("button", { type: "button", class: "provider-btn apple", id: "auth-apple" });
-    appleButton.innerHTML =
-      '<svg class="provider-logo" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" stroke="none" d="M16.37 12.65c-.02-2.2 1.8-3.26 1.88-3.31-1.02-1.5-2.62-1.7-3.19-1.72-1.36-.14-2.65.8-3.34.8-.69 0-1.75-.78-2.88-.76-1.48.02-2.85.86-3.61 2.19-1.54 2.67-.39 6.62 1.11 8.79.73 1.06 1.61 2.25 2.76 2.21 1.11-.04 1.53-.72 2.87-.72s1.72.72 2.89.7c1.19-.02 1.95-1.08 2.68-2.15.84-1.23 1.19-2.42 1.21-2.48-.03-.01-2.32-.89-2.34-3.55zM14.14 5.94c.61-.74 1.02-1.77.91-2.79-.88.04-1.94.59-2.57 1.33-.56.65-1.06 1.7-.93 2.7.98.08 1.98-.5 2.59-1.24z"/></svg>' +
-      '<span>Continue with Apple</span>';
-    appleButton.addEventListener("click", () => startOAuth("apple"));
-    wrapper.appendChild(appleButton);
-  }
+  const appleButton = el("button", { type: "button", class: "provider-btn apple", id: "auth-apple" });
+  appleButton.innerHTML =
+    '<svg class="provider-logo" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" stroke="none" d="M16.37 12.65c-.02-2.2 1.8-3.26 1.88-3.31-1.02-1.5-2.62-1.7-3.19-1.72-1.36-.14-2.65.8-3.34.8-.69 0-1.75-.78-2.88-.76-1.48.02-2.85.86-3.61 2.19-1.54 2.67-.39 6.62 1.11 8.79.73 1.06 1.61 2.25 2.76 2.21 1.11-.04 1.53-.72 2.87-.72s1.72.72 2.89.7c1.19-.02 1.95-1.08 2.68-2.15.84-1.23 1.19-2.42 1.21-2.48-.03-.01-2.32-.89-2.34-3.55zM14.14 5.94c.61-.74 1.02-1.77.91-2.79-.88.04-1.94.59-2.57 1.33-.56.65-1.06 1.7-.93 2.7.98.08 1.98-.5 2.59-1.24z"/></svg>' +
+    '<span>Continue with Apple</span>';
+  appleButton.addEventListener("click", () => startOAuth("apple"));
+  wrapper.appendChild(appleButton);
 
-  const signInProviders = appleReady ? "Google ose Apple" : "Google";
-  wrapper.appendChild(el("p", { class: "auth-note", text: `Mund të vazhdosh edhe si vizitor pa u identifikuar. Identifikimi bëhet vetëm me ${signInProviders} OAuth; Bio Chat nuk ruan fjalëkalime.` }));
+  wrapper.appendChild(el("p", { class: "auth-note", text: "Mund të vazhdosh edhe si vizitor pa u identifikuar. Identifikimi bëhet vetëm me Google ose Apple OAuth; Bio Chat nuk ruan fjalëkalime." }));
 
   const links = el("div", { class: "auth-links" });
   const privacy = el("button", { type: "button", class: "link-btn", text: "Privacy Policy", onClick: () => openPolicyModal("privacy") });
@@ -4293,22 +4437,30 @@ function openAuthModal() {
   wrapper.appendChild(links);
 
   openModal({
-    title: "Welcome to Bio Chat",
+    title: gate ? "Identifikohu për të vazhduar" : "Welcome to Bio Chat",
     content: wrapper,
     size: "auth",
-    actions: [{ label: "Close", onClick: closeModal }]
+    actions: [
+      { label: "Continue as visitor", onClick: closeModal },
+      { label: "Close", onClick: closeModal }
+    ],
+    onClose: typeof options.onClose === "function" ? options.onClose : null
   });
   if (googleGisReady) void setupGoogleGisButton(googleSlot, googleButton, googleInfo);
 }
 
 async function startOAuth(provider) {
+  authFlowInProgress = true;
   if (!authSession.loaded) await loadAuthSession();
   const info = authSession.providers && authSession.providers[provider];
   if (!authSession.loaded || !info) {
+    authFlowInProgress = false;
     showToast("Konfigurimi i identifikimit nuk u lexua nga serveri. Provo përsëri pas pak.", "error", 3600);
     return;
   }
   if (!info.configured) {
+    authFlowInProgress = false;
+    clearPendingDraft();
     showProviderSetupModal(provider);
     return;
   }
@@ -4329,14 +4481,17 @@ async function startOAuth(provider) {
     const loaded = await loadGoogleIdentityScript();
     if (loaded && ensureGoogleIdentity(info.clientId)) {
       window.google.accounts.id.prompt();
+      authFlowInProgress = false;
       return;
     }
+    authFlowInProgress = false;
     showToast("Google Sign-In nuk u ngarkua. Kontrollo lidhjen dhe provo përsëri.", "error", 3800);
     return;
   }
 
   if (provider === "apple" && info.httpsRequired) {
     showProviderSetupModal("apple");
+    authFlowInProgress = false;
     return;
   }
   window.location.href = apiUrl(`/auth/${provider}?returnTo=${encodeURIComponent(returnTo)}`);
@@ -4458,14 +4613,106 @@ function reloadAccountData() {
   applyPreferencesToUI();
 }
 
-function applyAuthScopeFromSession() {
+const PENDING_SEND_KEY = "biochat_pending_send_v1";
+let authFlowInProgress = false;
+let pendingDraftAutoResuming = false;
+
+function savePendingDraft(draft) {
+  try {
+    sessionStorage.setItem(PENDING_SEND_KEY, JSON.stringify({ ...draft, savedAt: Date.now() }));
+    return true;
+  } catch {
+    try {
+      sessionStorage.setItem(PENDING_SEND_KEY, JSON.stringify({ ...draft, image: null, document: null, savedAt: Date.now() }));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+function readPendingDraft() {
+  try {
+    const raw = sessionStorage.getItem(PENDING_SEND_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+function clearPendingDraft() {
+  try { sessionStorage.removeItem(PENDING_SEND_KEY); } catch {}
+}
+async function resumePendingDraftAfterAuth() {
+  if (pendingDraftAutoResuming || !authSession.user) return false;
+  const draft = readPendingDraft();
+  if (!draft) return false;
+  clearPendingDraft();
+  if (!String(draft.text || "").trim() && !draft.image && !draft.document) return false;
+  pendingDraftAutoResuming = true;
+  try {
+    input.value = String(draft.text || "");
+    resizeInput();
+    if (draft.imageMode) setImageMode(true);
+    if (draft.image && (draft.image.dataUrl || draft.image.url || draft.image.mediaId)) setPendingImage(draft.image);
+    if (draft.document && typeof draft.document.text === "string") {
+      pendingDocument = draft.document;
+      renderPendingDocument();
+    }
+    syncSendState();
+    await submitComposer();
+    return true;
+  } finally {
+    pendingDraftAutoResuming = false;
+  }
+}
+
+async function applyAuthScopeFromSession() {
   const nextScope = (authSession.user && authSession.user.id) || "";
-  if (nextScope !== dataScope) {
-    dataScope = nextScope;
-    reloadAccountData();
-  } else {
+  if (authSession.user) {
+    const scopeChanged = nextScope !== dataScope;
+    serverHistoryReady = false;
+    serverHistoryLoading = true;
+    if (scopeChanged) {
+      dataScope = nextScope;
+      reloadAccountData();
+    }
+    const loadPromise = (async () => {
+      try {
+        await loadServerChats({ allowLocalMigration: scopeChanged });
+      } catch (error) {
+        console.warn("[Bio Chat] Server chats load failed:", error?.message || error);
+        // Keep whatever is on screen, but block syncing so a temporary network
+        // error can never overwrite the account's saved chats with an empty list.
+        serverHistoryReady = false;
+        showToast("Historiku i bisedave nuk u lexua nga serveri. Rifresko faqen për ta riprovuar.", "error", 4200);
+      } finally {
+        serverHistoryLoading = false;
+      }
+    })();
+    serverHistoryPromise = loadPromise;
+    await loadPromise;
+    renderHistory();
+    renderProjects();
     renderAccountUI();
-    if (typeof settingsPanelRefresh === "function" && settingsSection === "account") refreshSettingsPanel();
+    syncSendState();
+    if (!currentChat) {
+      messagesBox.innerHTML = "";
+      welcome.style.display = "block";
+    } else {
+      renderCurrentChat();
+    }
+  } else {
+    serverHistoryReady = false;
+    serverHistoryLoading = false;
+    serverHistoryPromise = null;
+    if (nextScope !== dataScope) {
+      dataScope = nextScope;
+      reloadAccountData();
+    } else {
+      renderAccountUI();
+      if (typeof settingsPanelRefresh === "function" && settingsSection === "account") refreshSettingsPanel();
+    }
   }
 }
 
@@ -4483,7 +4730,7 @@ async function loadAuthSession() {
   } catch {
     authSession = { user: null, providers: null, version: "2.0.0", loaded: false };
   }
-  applyAuthScopeFromSession();
+  await applyAuthScopeFromSession();
   return authSession;
 }
 
@@ -4506,8 +4753,11 @@ async function initAuth() {
       content: authErrorMessage(errorCode),
       actions: [{ label: "OK", className: "primary", onClick: closeModal }]
     });
-  } else if (success && authSession.user) {
-    showToast(`U identifikove si ${displayNameFor(authSession.user)}.`, "success", 3200);
+    return;
+  }
+  if (authSession.user) {
+    if (success) showToast(`U identifikove si ${displayNameFor(authSession.user)}.`, "success", 3200);
+    await resumePendingDraftAfterAuth();
   } else if (success) {
     openModal({
       title: "Identifikimi nuk u ruajt",
@@ -5166,7 +5416,7 @@ async function deleteLocalAccountData() {
 }
 
 function buildDataSection(panel) {
-  panel.appendChild(settingHeading("Kontrolli i të dhënave", "Të dhënat e tua ruhen vetëm në këtë shfletues (localStorage). Serveri nuk ruan biseda në bazë të dhënash."));
+  panel.appendChild(settingHeading("Kontrolli i të dhënave", "Kur je i identifikuar, bisedat, imazhet e gjeneruara dhe historiku ruhen në bazë të dhënash në server për llogarinë tënde. Vizitorit të dhënat i ruhen vetëm në këtë shfletues (localStorage)."));
 
   const messageCount = conversations.reduce((total, chat) => total + (Array.isArray(chat.messages) ? chat.messages.length : 0), 0);
   const stats = [
@@ -5198,7 +5448,7 @@ function buildDataSection(panel) {
       "Fshirja",
       settingRow(
         "Fshi të gjitha bisedat",
-        `Fshin përgjithmonë ${conversations.length} biseda nga ky shfletues për llogarinë/vizitorin aktual. Projektet dhe memoria mbeten.`,
+        `Fshin përgjithmonë ${conversations.length} biseda të llogarisë/vizitorit aktual. Për përdoruesit e identifikuar fshihen edhe nga serveri. Projektet dhe memoria mbeten.`,
         makeButton(
           "Fshi bisedat",
           "danger",
@@ -5209,7 +5459,7 @@ function buildDataSection(panel) {
             }
             openConfirmDialog({
               title: "Fshi të gjitha bisedat?",
-              message: `Do të fshihen përgjithmonë ${conversations.length} biseda nga ky shfletues. Ky veprim nuk mund të kthehet.`,
+              message: `Do të fshihen përgjithmonë ${conversations.length} biseda. Për përdoruesit e identifikuar ato fshihen edhe nga serveri. Ky veprim nuk mund të kthehet.`,
               confirmLabel: "Fshi të gjitha",
               danger: true,
               onConfirm: deleteAllConversations
@@ -5221,13 +5471,13 @@ function buildDataSection(panel) {
       settingRow(
         authSession.user ? "Fshi llogarinë lokale dhe të dhënat" : "Fshi llogarinë lokale (vizitor) dhe të dhënat",
         authSession.user
-          ? "Fshin të gjitha të dhënat e ruajtura lokalisht për këtë llogari në këtë shfletues dhe të shkëput nga sesioni. Llogaria te Google/Apple/OpenAI nuk fshihet."
+          ? "Fshin të gjitha të dhënat e ruajtura lokalisht për këtë llogari në këtë shfletues dhe të shkëput nga sesioni. Bisedat në server mbeten. Llogaria te Google/Apple/OpenAI nuk fshihet."
           : "Fshin të gjitha bisedat, projektet, memorien, imazhet, profilin dhe udhëzimet e vizitorit nga ky shfletues. Preferencat e pajisjes (tema, gjuha) mbeten.",
         makeButton("Fshi të dhënat", "danger", () => {
           openConfirmDialog({
             title: authSession.user ? "Fshi llogarinë lokale?" : "Fshi të dhënat e vizitorit?",
             message: authSession.user
-              ? "Të gjitha bisedat, projektet, memoria, imazhet, profili dhe udhëzimet e kësaj llogarie në këtë shfletues do të fshihen përgjithmonë dhe do të shkëputesh. Ky veprim nuk mund të kthehet."
+              ? "Të gjitha bisedat, projektet, memoria, imazhet, profili dhe udhëzimet e kësaj llogarie në këtë shfletues do të fshihen përgjithmonë dhe do të shkëputesh. Bisedat në server nuk fshihen. Ky veprim nuk mund të kthehet."
               : "Të gjitha bisedat, projektet, memoria, imazhet, profili dhe udhëzimet e vizitorit në këtë shfletues do të fshihen përgjithmonë. Ky veprim nuk mund të kthehet.",
             confirmLabel: "Fshi përgjithmonë",
             danger: true,
@@ -5268,7 +5518,7 @@ function buildSecuritySection(panel) {
           : "Llogaria lokale e vizitorit nuk ka fjalëkalim. Për identifikim të sigurt përdor Google ose Apple OAuth.",
         el("span", { class: "status-pill", text: user ? "OAuth" : "Pa fjalëkalim" })
       ),
-      settingRow("Google OAuth", "Identifikim me Google (Google Identity Services popup; verifikim ID token në server).", el("span", { class: `status-pill${providers.google?.configured ? " ok" : ""}`, text: googleStatus })),
+      settingRow("Google OAuth", "Identifikim me Google OAuth 2.0 (ridrejtim te Google dhe verifikim në server).", el("span", { class: `status-pill${providers.google?.configured ? " ok" : ""}`, text: googleStatus })),
       settingRow("Apple OAuth", "Identifikim me Apple (Service ID + çelës .p8 në server; kërkon HTTPS).", el("span", { class: `status-pill${providers.apple?.configured ? " ok" : ""}`, text: appleStatus }))
     )
   );
@@ -5589,7 +5839,7 @@ function suggest(text) {
   submitComposer();
 }
 
-function submitComposer() {
+async function submitComposer() {
   if (busy) {
     stopGeneration();
     return false;
@@ -5603,6 +5853,33 @@ function submitComposer() {
   const attachedImage = pendingImage;
   const attachedDocument = pendingDocument;
   if (!raw && !attachedImage && !attachedDocument) return false;
+
+  if (!authSession.loaded) await loadAuthSession();
+  if (authSession.user && serverHistoryLoading && serverHistoryPromise) await serverHistoryPromise;
+  if (!authSession.user) {
+    savePendingDraft({
+      text: raw,
+      imageMode,
+      image: attachedImage
+        ? {
+            dataUrl: attachedImage.dataUrl || "",
+            url: attachedImage.url || "",
+            mediaId: attachedImage.mediaId || "",
+            mime: attachedImage.mime || "",
+            name: attachedImage.name || ""
+          }
+        : null,
+      document: attachedDocument ? { ...attachedDocument } : null
+    });
+    openAuthModal({
+      gate: true,
+      onClose: () => {
+        if (!authFlowInProgress) clearPendingDraft();
+        authFlowInProgress = false;
+      }
+    });
+    return false;
+  }
 
   stopListening();
   closeAttachmentMenu();
@@ -5620,8 +5897,8 @@ function submitComposer() {
   clearPendingImage();
   if (attachedDocument) clearPendingDocument();
 
-  if (wantsImageGeneration) sendImageRequest(text, attachedImage || null);
-  else sendMessage(text, attachedImage, attachedDocument);
+  if (wantsImageGeneration) await sendImageRequest(text, attachedImage || null);
+  else await sendMessage(text, attachedImage, attachedDocument);
   return true;
 }
 

@@ -8,6 +8,8 @@ const path = require("path");
 const mammoth = require("mammoth");
 const { PDFParse } = require("pdf-parse");
 const { version: APP_VERSION } = require("./package.json");
+const store = require("./database");
+store.init();
 
 const IS_PRODUCTION = process.env.NODE_ENV === "production";
 // Public production domain of this Bio Chat service. Used as the default
@@ -564,16 +566,45 @@ function buildImageRequestOptions(body, model) {
   return { size, quality, format, count, outputCompression, background };
 }
 
-function buildImageResponse(result, model, options) {
+function requireAuth(req, res, next) {
+  const session = getSession(req);
+  if (!session) {
+    return res.status(401).json({ error: "Duhet të identifikohesh për të vazhduar.", code: "AUTH_REQUIRED" });
+  }
+  req.authSession = session;
+  try {
+    store.ensureUserRow({
+      id: session.scope,
+      provider: session.provider,
+      providerSub: session.providerSub || session.scope,
+      name: session.name,
+      email: session.email,
+      picture: session.picture
+    });
+  } catch (error) {
+    logError("DB_USER", error);
+  }
+  return next();
+}
+
+async function storeGeneratedImages(result, userId, model, options) {
   const mime = IMAGE_FORMAT_MIME[options.format] || "image/png";
-  const items = (Array.isArray(result?.data) ? result.data : [])
-    .map((data) => {
-      const url = data?.url || (data?.b64_json ? `data:${mime};base64,${data.b64_json}` : "");
-      if (!url) return null;
-      const item = { url, revisedPrompt: data?.revised_prompt || "" };
-      return item;
-    })
-    .filter(Boolean);
+  const items = [];
+  const dataItems = Array.isArray(result?.data) ? result.data : [];
+  for (const data of dataItems) {
+    let buffer = null;
+    if (data?.b64_json) {
+      buffer = Buffer.from(String(data.b64_json), "base64");
+    } else if (data?.url) {
+      try {
+        const response = await fetch(String(data.url), { signal: AbortSignal.timeout(60000) });
+        if (response.ok) buffer = Buffer.from(await response.arrayBuffer());
+      } catch {}
+    }
+    if (!buffer || !buffer.length) continue;
+    const stored = store.addMedia(userId, mime, buffer, `biochat-${options.format}-${Date.now()}`);
+    items.push({ id: stored.id, url: stored.url, revisedPrompt: data?.revised_prompt || "" });
+  }
   if (!items.length) return null;
   return {
     images: items,
@@ -605,7 +636,7 @@ app.get("/api/models", (req, res) => {
   });
 });
 
-app.post("/api/chat", async (req, res) => {
+app.post("/api/chat", requireAuth, async (req, res) => {
   try {
     const { messages, mode, image, document, memory, webSearch, language, customInstructions, responseStyle } = req.body || {};
     const ai = getClient();
@@ -769,7 +800,7 @@ app.post("/api/chat", async (req, res) => {
   }
 });
 
-app.post("/api/image", async (req, res) => {
+app.post("/api/image", requireAuth, async (req, res) => {
   try {
     const body = req.body || {};
     const { prompt, mode } = body;
@@ -806,7 +837,7 @@ app.post("/api/image", async (req, res) => {
     if (options.background) payload.background = options.background;
 
     const result = await ai.images.generate(payload);
-    const response = buildImageResponse(result, model, options);
+    const response = await storeGeneratedImages(result, req.authSession.scope, model, options);
     if (!response) {
       return res.status(502).json({ error: "API nuk ktheu imazh. Kontrollo IMAGE_MODEL dhe aksesin e llogarisë." });
     }
@@ -818,10 +849,10 @@ app.post("/api/image", async (req, res) => {
   }
 });
 
-app.post("/api/image/edit", async (req, res) => {
+app.post("/api/image/edit", requireAuth, async (req, res) => {
   try {
     const body = req.body || {};
-    const { prompt, mode, image, name } = body;
+    const { prompt, mode, image, imageId, name } = body;
 
     if (typeof mode !== "undefined" && mode !== "image") {
       return res.status(400).json({ error: "Modalitet i pavlefshëm për editimin e imazhit." });
@@ -835,7 +866,16 @@ app.post("/api/image/edit", async (req, res) => {
       return res.status(400).json({ error: "Udhëzimi është shumë i gjatë (max 4000 karaktere)." });
     }
 
-    const parsedImage = parseImagePayload(image);
+    let parsedImage = null;
+    let sourceName = name;
+    if (imageId) {
+      const stored = store.getMedia(req.authSession.scope, imageId);
+      if (!stored) return res.status(404).json({ error: "Imazhi për editim nuk u gjet." });
+      parsedImage = { mime: stored.mime, dataUrl: `data:${stored.mime};base64,${stored.data.toString("base64")}` };
+      sourceName = stored.name || name;
+    } else {
+      parsedImage = parseImagePayload(image);
+    }
     if (!parsedImage) {
       return res.status(400).json({ error: "Imazhi për editim mungon." });
     }
@@ -850,7 +890,7 @@ app.post("/api/image/edit", async (req, res) => {
     const base64 = parsedImage.dataUrl.split(",")[1] || "";
     const bytes = Buffer.from(base64, "base64");
     const extension = parsedImage.mime === "image/png" ? "png" : parsedImage.mime === "image/webp" ? "webp" : "jpg";
-    const originalName = String(name || `biochat-edit.${extension}`).trim();
+    const originalName = String(sourceName || `biochat-edit.${extension}`).trim();
     const safeName = (originalName.replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 80) || `biochat-edit.${extension}`).replace(/\.[A-Za-z0-9]+$/, `.${extension}`);
     const uploadFile = new File([bytes], safeName, { type: parsedImage.mime });
 
@@ -867,7 +907,7 @@ app.post("/api/image/edit", async (req, res) => {
     if (options.background) payload.background = options.background;
 
     const result = await ai.images.edit(payload);
-    const response = buildImageResponse(result, model, options);
+    const response = await storeGeneratedImages(result, req.authSession.scope, model, options);
     if (!response) {
       return res.status(502).json({ error: "API nuk ktheu imazhin e editur. Provo një udhëzim tjetër." });
     }
@@ -1451,10 +1491,12 @@ app.post("/api/auth/google", async (req, res) => {
     const session = {
       scope: scopeIdFor("google", payload.sub),
       provider: "google",
+      providerSub: String(payload.sub),
       name: (rawName || "Bio Chat user").slice(0, 120),
       email,
       picture
     };
+    store.ensureUserRow({ id: session.scope, provider: "google", providerSub: String(payload.sub), name: session.name, email, picture });
     setSessionCookie(req, res, session);
     res.json({ user: publicUser(session), providers: publicProviderInfo(req), version: APP_VERSION });
   } catch (error) {
@@ -1565,10 +1607,12 @@ app.get("/auth/google/callback", async (req, res) => {
     const session = {
       scope: scopeIdFor("google", info.sub),
       provider: "google",
+      providerSub: String(info.sub),
       name: String(info.name || info.given_name || (email ? email.split("@")[0] : "Bio Chat user")).slice(0, 120),
       email,
       picture
     };
+    store.ensureUserRow({ id: session.scope, provider: "google", providerSub: String(info.sub), name: session.name, email, picture });
     setSessionCookie(req, res, session);
     authSuccessRedirect(res, stateData.returnTo || "/");
   } catch (error) {
@@ -1658,10 +1702,12 @@ app.post("/auth/apple/callback", express.urlencoded({ extended: false, limit: "6
     const session = {
       scope: scopeIdFor("apple", claims.sub),
       provider: "apple",
+      providerSub: String(claims.sub),
       name: String(name || "Bio Chat user").slice(0, 120),
       email,
       picture: ""
     };
+    store.ensureUserRow({ id: session.scope, provider: "apple", providerSub: String(claims.sub), name: session.name, email, picture: "" });
     setSessionCookie(req, res, session);
     authSuccessRedirect(res, stateData.returnTo || "/");
   } catch (error) {
@@ -1673,6 +1719,62 @@ app.post("/auth/apple/callback", express.urlencoded({ extended: false, limit: "6
 // Apple only posts to the callback. A stray GET should fail cleanly instead of 404.
 app.get("/auth/apple/callback", (req, res) => {
   authErrorRedirect(res, "apple_failed");
+});
+
+/* =================================================
+   USER DATA API — CHATS + MEDIA (authenticated)
+================================================== */
+
+app.get("/api/chats", requireAuth, (req, res) => {
+  res.set("Cache-Control", "no-store");
+  try {
+    const chats = store.listChats(req.authSession.scope);
+    res.json({ chats });
+  } catch (error) {
+    logError("DB_CHATS_LIST", error);
+    res.status(500).json({ error: "Historiku i bisedave nuk mund të lexohet." });
+  }
+});
+
+app.put("/api/chats/sync", requireAuth, (req, res) => {
+  res.set("Cache-Control", "no-store");
+  try {
+    const chats = Array.isArray(req.body?.chats) ? req.body.chats : [];
+    const result = store.syncChats(req.authSession.scope, chats);
+    res.json({ ok: true, chats: result.chats, messages: result.messages });
+  } catch (error) {
+    logError("DB_CHATS_SYNC", error);
+    res.status(500).json({ error: "Historiku i bisedave nuk mund të ruhet." });
+  }
+});
+
+app.post("/api/media", requireAuth, (req, res) => {
+  try {
+    const body = req.body || {};
+    const parsedImage = parseImagePayload({ dataUrl: body.dataUrl, mime: body.mime });
+    if (!parsedImage) return res.status(400).json({ error: "Imazhi mungon." });
+    const buffer = Buffer.from(parsedImage.dataUrl.split(",")[1] || "", "base64");
+    const stored = store.addMedia(req.authSession.scope, parsedImage.mime, buffer, body.name || "image");
+    res.status(201).json({ id: stored.id, url: stored.url, mime: stored.mime, size: stored.size });
+  } catch (error) {
+    logError("DB_MEDIA_UPLOAD", error);
+    const safe = safeError(error);
+    res.status(safe.status).json({ error: safe.message });
+  }
+});
+
+app.get("/api/media/:id", requireAuth, (req, res) => {
+  try {
+    const media = store.getMedia(req.authSession.scope, req.params.id);
+    if (!media) return res.status(404).type("text/plain").send("Not found");
+    res.set("Content-Type", media.mime || "image/png");
+    res.set("Cache-Control", "private, max-age=3600");
+    res.set("Content-Disposition", `inline; filename="${String(media.name || "image").replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 80) || "image"}"`);
+    res.send(media.data);
+  } catch (error) {
+    logError("DB_MEDIA_GET", error);
+    res.status(500).type("text/plain").send("Gabim i brendshëm i serverit.");
+  }
 });
 
 // Unknown API routes must return JSON (never the default Express HTML error page),

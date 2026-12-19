@@ -1789,8 +1789,15 @@ function updateStudioResult() {
   if (studio.generating) {
     const loading = document.createElement("div");
     loading.className = "studio-placeholder";
-    loading.innerHTML =
-      '<span class="loading-dots"><span></span><span></span><span></span></span><span>Po gjeneroj imazhin me AI...</span>';
+    const indicator = document.createElement("div");
+    indicator.className = "loading-indicator";
+    indicator.setAttribute("role", "status");
+    indicator.setAttribute("aria-label", "Po gjeneroj imazhin me AI...");
+    const dot = document.createElement("span");
+    dot.className = "thinking-dot";
+    dot.setAttribute("aria-hidden", "true");
+    indicator.appendChild(dot);
+    loading.appendChild(indicator);
     container.appendChild(loading);
     return;
   }

@@ -1095,6 +1095,19 @@ body.light .bubble pre {
   font-size: 13px;
 }
 
+.message.streaming .bubble {
+  white-space: normal;
+}
+
+.message.streaming .loading-indicator {
+  margin-bottom: 7px;
+}
+
+.stream-content {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .loading-dots {
   display: inline-flex;
   gap: 5px;

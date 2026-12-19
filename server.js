@@ -222,7 +222,10 @@ function getClient(options = {}) {
   const defaultTimeout = positiveInt(process.env.OPENAI_TIMEOUT_MS, 120000);
   const timeout = positiveInt(options.timeout, defaultTimeout);
   const maxRetries = Number.isInteger(options.maxRetries) ? options.maxRetries : 1;
-  return new OpenAI({ apiKey, timeout, maxRetries });
+  const baseURL = String(process.env.OPENAI_BASE_URL || "").trim();
+  const clientOptions = { apiKey, timeout, maxRetries };
+  if (baseURL) clientOptions.baseURL = baseURL;
+  return new OpenAI(clientOptions);
 }
 
 function getModel(mode) {
@@ -755,6 +758,102 @@ app.post("/api/chat", requireAuth, async (req, res) => {
       if (useReasoning) variants.push({ reasoning: false });
     }
 
+    const isRetryableVariantError = (err) => {
+      const status = err?.status || err?.response?.status;
+      const msg = String(err?.error?.message || err?.message || "").toLowerCase();
+      return (
+        status === 400 &&
+        (msg.includes("reasoning") ||
+          msg.includes("web_search") ||
+          msg.includes("web search") ||
+          msg.includes("tool") ||
+          msg.includes("unsupported") ||
+          msg.includes("unknown") ||
+          msg.includes("parameter"))
+      );
+    };
+
+    const wantsStream = req.body?.stream === true;
+    if (wantsStream) {
+      let lastStreamError = null;
+      for (let i = 0; i < variants.length; i += 1) {
+        const variant = variants[i];
+        const payload = { ...basePayload, stream: true };
+        if (variant.reasoning) payload.reasoning = { effort: "medium" };
+        if (variant.tool) payload.tools = [{ type: variant.tool }];
+
+        let headersStarted = false;
+        let streamed = "";
+        let upstream = null;
+        const writeEvent = (event) => {
+          if (!headersStarted) {
+            res.status(200);
+            res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+            res.setHeader("Cache-Control", "no-cache, no-transform");
+            res.setHeader("Connection", "keep-alive");
+            res.setHeader("X-Accel-Buffering", "no");
+            if (typeof res.flushHeaders === "function") res.flushHeaders();
+            headersStarted = true;
+          }
+          if (!res.writableEnded) res.write(`data: ${JSON.stringify(event)}\n\n`);
+        };
+        const onClose = () => {
+          if (res.writableEnded) return;
+          try { upstream?.controller?.abort?.(); } catch {}
+        };
+
+        try {
+          upstream = await ai.responses.create(payload);
+          res.on("close", onClose);
+          let completedResponse = null;
+          for await (const event of upstream) {
+            const type = event?.type || "";
+            if (type === "response.output_text.delta" && typeof event.delta === "string" && event.delta) {
+              streamed += event.delta;
+              writeEvent({ type: "delta", delta: event.delta });
+            } else if (type === "response.completed") {
+              completedResponse = event.response || null;
+            } else if (type === "response.failed" || type === "error") {
+              const raw = event?.response?.error || event?.error || event?.message || "Stream failed";
+              const detail = typeof raw === "string" ? raw : raw?.message || "Stream failed";
+              const streamErr = new Error(detail);
+              streamErr.status = 502;
+              throw streamErr;
+            }
+            if (res.writableEnded) break;
+          }
+          if (res.destroyed || res.writableEnded) return;
+          const reply = (streamed || extractReplyText(completedResponse || {})).trim();
+          if (!reply) {
+            const emptyErr = new Error(
+              completedResponse?.status === "incomplete"
+                ? "Përgjigjja e AI u ndërpre para se të përfundonte (arriti limitin ose u bllokua nga filtri i përmbajtjes). Provo përsëri ose shkurto pyetjen."
+                : "AI nuk ktheu përgjigje. Kontrollo modelin dhe përgjigjen e API."
+            );
+            emptyErr.status = 502;
+            throw emptyErr;
+          }
+          writeEvent({ type: "done", reply, sources: extractSources(completedResponse || {}), model: selectedModel, mode: selectedMode });
+          res.end();
+          return;
+        } catch (err) {
+          lastStreamError = err;
+          if (res.destroyed) return;
+          if (headersStarted) {
+            if (!res.writableEnded) {
+              try { res.write(`data: ${JSON.stringify({ type: "error", error: safeError(err).message })}\n\n`); } catch {}
+              try { res.end(); } catch {}
+            }
+            return;
+          }
+          if (!isRetryableVariantError(err) || i === variants.length - 1) throw err;
+        } finally {
+          res.off("close", onClose);
+        }
+      }
+      if (lastStreamError) throw lastStreamError;
+    }
+
     let response = null;
     let lastError = null;
     for (let i = 0; i < variants.length; i += 1) {
@@ -768,18 +867,7 @@ app.post("/api/chat", requireAuth, async (req, res) => {
         break;
       } catch (err) {
         lastError = err;
-        const status = err?.status || err?.response?.status;
-        const msg = String(err?.error?.message || err?.message || "").toLowerCase();
-        const retryable =
-          status === 400 &&
-          (msg.includes("reasoning") ||
-            msg.includes("web_search") ||
-            msg.includes("web search") ||
-            msg.includes("tool") ||
-            msg.includes("unsupported") ||
-            msg.includes("unknown") ||
-            msg.includes("parameter"));
-        if (!retryable || i === variants.length - 1) throw err;
+        if (!isRetryableVariantError(err) || i === variants.length - 1) throw err;
       }
     }
     if (!response) throw lastError || new Error("Kërkesa nuk u ekzekutua.");

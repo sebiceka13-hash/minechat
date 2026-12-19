@@ -1713,6 +1713,7 @@ async function requestAssistantReply(chat, options = {}) {
     const selected = selectedModelInfo();
     const webActive = webSearchEnabled && (modelConfig ? selected?.webSearch === true : true);
     if (webActive) payload.webSearch = true;
+    payload.stream = true;
 
     const response = await apiFetch("/api/chat", {
       method: "POST",
@@ -1722,16 +1723,85 @@ async function requestAssistantReply(chat, options = {}) {
     });
 
     let data = {};
-    try {
-      data = await response.json();
-    } catch {
-      throw new Error("Serveri nuk ktheu përgjigje të vlefshme.");
-    }
-
     if (!response.ok) {
+      try {
+        data = await response.json();
+      } catch {}
       throw new Error(data.error || `Gabim serveri (${response.status}).`);
     }
-    if (typeof data.reply !== "string" || !data.reply.trim()) {
+
+    const contentType = String(response.headers.get("content-type") || "").toLowerCase();
+    if (contentType.includes("text/event-stream") && response.body && typeof response.body.getReader === "function") {
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let streamedReply = "";
+      let streamContent = null;
+      let doneEvent = null;
+
+      const ensureStreamContent = () => {
+        if (streamContent) return streamContent;
+        loadingRow.classList.add("streaming");
+        const bubble = loadingRow.querySelector(".bubble");
+        streamContent = document.createElement("div");
+        streamContent.className = "stream-content";
+        bubble?.appendChild(streamContent);
+        return streamContent;
+      };
+      const processStreamBlock = (block) => {
+        const dataText = block
+          .split("\n")
+          .filter((line) => line.startsWith("data:"))
+          .map((line) => line.slice(5).trimStart())
+          .join("\n");
+        if (!dataText) return;
+        let evt = null;
+        try { evt = JSON.parse(dataText); } catch { return; }
+        if (!evt || typeof evt !== "object") return;
+        if (evt.type === "delta" && typeof evt.delta === "string" && evt.delta) {
+          streamedReply += evt.delta;
+          const node = ensureStreamContent();
+          if (node) node.textContent = streamedReply;
+          scrollToBottom();
+        } else if (evt.type === "done") {
+          doneEvent = evt;
+        } else if (evt.type === "error") {
+          throw new Error(String(evt.error || "Gabim gjatë transmetimit të përgjigjes."));
+        }
+      };
+      const drainBuffer = () => {
+        let idx;
+        while ((idx = buffer.indexOf("\n\n")) !== -1) {
+          const block = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 2);
+          processStreamBlock(block);
+        }
+      };
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        drainBuffer();
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        buffer += "\n\n";
+        drainBuffer();
+      }
+      if (!doneEvent) {
+        throw new Error("Lidhja me serverin u ndërpre para se përgjigja të përfundonte. Provo përsëri.");
+      }
+      data = doneEvent;
+    } else {
+      try {
+        data = await response.json();
+      } catch {
+        throw new Error("Serveri nuk ktheu përgjigje të vlefshme.");
+      }
+    }
+
+    if (!data || typeof data.reply !== "string" || !data.reply.trim()) {
       throw new Error("Përgjigja e AI ishte bosh.");
     }
 
@@ -5132,7 +5202,7 @@ function buildAccountSection(panel) {
       settingRow(user ? "E identifikuar" : "Vizitor (lokale)", statusDescription, statusActions),
       el("p", {
         class: "setting-note",
-        text: "Bisedat e vizitorit dhe të një llogarie të identifikuar ruhen në hapësira të veçanta në këtë shfletues dhe nuk përzihen. Bisedat e vizitorit nuk kalojnë automatikisht në llogari."
+        text: "Bisedat e llogarisë së identifikuar ruhen në bazë të dhënash në server; bisedat e vizitorit ruhen vetëm në këtë shfletues. Ato nuk përzihen dhe bisedat e vizitorit nuk kalojnë automatikisht në llogari."
       })
     )
   );
@@ -5475,7 +5545,7 @@ function buildSecuritySection(panel) {
       ),
       el("p", {
         class: "setting-note",
-        text: "Serveri nuk ruan një bazë të dhënash me sesione, prandaj nuk shfaqet një listë e pajisjeve të tjera të identifikuara. Sign out fshin cookie-n e sesionit në këtë shfletues; për të shkëputur pajisje të tjera, dil nga llogaria atje."
+        text: "Serveri përdor cookie sesioni të nënshkruar dhe nuk ruan një listë sesionesh, prandaj nuk shfaqet një listë e pajisjeve të tjera të identifikuara. Sign out fshin cookie-n e sesionit në këtë shfletues; për t'u shkëputur nga pajisje të tjera, dil nga llogaria atje."
       }),
       user ? el("p", { class: "setting-note", text: "Për siguri më të lartë në prodhim, vendos SESSION_SECRET në Railway Variables që cookie-t e nënshkruara të mos pavlefshmëzohen pas çdo rinisjeje." }) : null
     )
@@ -5519,8 +5589,10 @@ function buildAboutSection(panel) {
       ),
       settingRow(
         "Të dhënat e bisedave",
-        "Ruhen në localStorage të këtij shfletuesi, të ndara sipas llogarisë/vizitorit.",
-        el("span", { class: "status-pill ok", text: "Lokale" })
+        authSession.user
+          ? "Për llogarinë e identifikuar ruhen në bazë të dhënash në server; vizitorit ruhen në këtë shfletues (localStorage)."
+          : "Ruhen në këtë shfletues (localStorage) nën hapësirën e vizitorit.",
+        el("span", { class: "status-pill ok", text: authSession.user ? "Server" : "Lokale" })
       )
     )
   );
@@ -5621,7 +5693,7 @@ const POLICY_DOCS = {
           "Pse nuk marr përgjigje nga AI? — Kontrolloni që OPENAI_API_KEY dhe modelet (FAST_MODEL, THINKING_MODEL, PRO_MODEL) janë konfiguruar në server (.env lokalisht ose Variables në Railway) dhe që llogaria OpenAI ka akses/billing.",
           "Ku ruhen bisedat e mia? — Për llogaritë e identifikuara ato ruhen në bazë të dhënash në server; vizitorit vetëm në këtë shfletues (localStorage).",
           "Si t'i fshij të dhënat? — Settings → DATA CONTROLS → Fshi bisedat ose Fshi të dhënat. Për të shkëputur llogarinë: Sign out.",
-          "Si të ndryshoj gjuhën ose stilin e përgjigjeve? — Settings → GENERAL (gjuha) dhe Settings → PERSONALIZATION (stili, udhëzimet e personalizuara, memoria).",
+          "Si të ndryshoj gjuhën ose stilin e përgjigjeve? - Settings → LANGUAGE (gjuha) dhe Settings → PERSONALIZATION (stili, udhëzimet e personalizuara, memoria).",
           "Pse butoni Google nuk identifikohet? — Kredencialet OAuth duhet të vendosen në server; shihni konfigurimin më poshtë. Pa to, Bio Chat shfaq një mesazh konfigurimi dhe nuk simulon hyrje."
         ]
       },

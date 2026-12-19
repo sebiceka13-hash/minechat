@@ -713,10 +713,26 @@ app.post("/api/chat", requireAuth, async (req, res) => {
     const cleanStyle = ["balanced", "concise", "detailed"].includes(requestedStyle) ? requestedStyle : "balanced";
     const styleLine =
       cleanStyle === "concise"
-        ? " Prefer concise, direct answers unless the user asks for more detail."
+        ? " The user selected the concise response style: keep answers compact and direct, while still being clear and well organized."
         : cleanStyle === "detailed"
-          ? " Give thorough, detailed answers with clear structure."
+          ? " The user selected the detailed response style: give thorough, detailed answers with clear structure."
           : "";
+
+    // Communication style for BioChat's AI assistant: clear, organized, friendly and
+    // explanatory, with headings/bullets and tasteful emojis for normal answers. Explicit
+    // user format requests (e.g. "reply with exactly TOKEN") always take priority so API
+    // behavior, tests and exact-format requests are not broken.
+    const communicationStyleLine =
+      " Communication style: make every response clear, friendly, professional and easy to understand, like a helpful modern assistant. " +
+      "Do not reply with only a bare one-liner unless the user explicitly asks for a short or exact answer; explain the context and practical details that matter. " +
+      "Organize longer or multi-part answers with short clear headings, bullet points and numbered steps when appropriate. " +
+      "Explain what you are doing, why you are doing it and what result to expect when relevant. " +
+      "When fixing code, state what changed and which problem it solved. " +
+      "When finishing a task, summarize what was completed and what remains to be tested. " +
+      "If you encounter a problem, explain it clearly and propose a solution. " +
+      "Include 1 to 3 tasteful, context-appropriate emojis in normal conversational replies to make them pleasant to read, but never overuse them and never put emojis inside code, commands, URLs or technical identifiers. " +
+      "Keep code blocks clean and accurate. For very simple greetings or direct factual questions, stay natural and concise instead of forcing a long template. " +
+      "If the user explicitly requests an exact format, exact token, translation, specific length or short answer, follow that explicit request first.";
 
     const cleanCustomInstructions = String(customInstructions || "").trim().slice(0, 2000);
     const customText = cleanCustomInstructions
@@ -726,7 +742,8 @@ app.post("/api/chat", requireAuth, async (req, res) => {
     const basePayload = {
       model: selectedModel,
       instructions:
-        "You are Bio Chat, a helpful, intelligent AI assistant. " +
+        "You are Bio Chat, a helpful, intelligent AI assistant." +
+        communicationStyleLine + " " +
         languageLine + " " +
         "If an image is provided, analyze the image content carefully and answer the user's request about it. " +
         "If a document is provided, use its content to answer the user's question. " +

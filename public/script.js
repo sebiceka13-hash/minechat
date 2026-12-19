@@ -4134,13 +4134,10 @@ function openConfirmDialog({ title, message, confirmLabel = "Konfirmo", cancelLa
 
 const AUTH_ERROR_TEXT = {
   google_denied: "Identifikimi me Google u anulua.",
-  apple_denied: "Identifikimi me Apple u anulua.",
   google_state_mismatch: "Sesioni i identifikimit me Google skadoi ose nuk përputhet (state i pavlefshëm). Provo përsëri.",
-  apple_state_mismatch: "Sesioni i identifikimit me Apple skadoi ose nuk përputhet (state i pavlefshëm). Provo përsëri.",
   google_secret_missing: "Google OAuth kërkon GOOGLE_CLIENT_SECRET në server për flow-in me redirect. Vendos GOOGLE_CLIENT_ID dhe GOOGLE_CLIENT_SECRET në .env (lokalisht) ose te Variables në Railway dhe provo përsëri.",
   google_client_invalid: "Google OAuth client është i fshirë ose i pavlefshëm (deleted_client / invalid_client). Krijo një Google OAuth 2.0 Web Client të ri në Google Cloud Console dhe përditëso GOOGLE_CLIENT_ID dhe GOOGLE_CLIENT_SECRET në server.",
-  google_redirect_mismatch: "Redirect URI nuk përputhet me Google Cloud Console. Shto https://biochat-production-f6e0c7ce.up.railway.app/auth/google/callback te Authorized redirect URIs.",
-  apple_client_invalid: "Apple OAuth client është i pavlefshëm (invalid_client). Kontrollo APPLE_CLIENT_ID (Service ID), APPLE_TEAM_ID, APPLE_KEY_ID, APPLE_PRIVATE_KEY dhe Return URL https://biochat-production-f6e0c7ce.up.railway.app/auth/apple/callback."
+  google_redirect_mismatch: "Redirect URI nuk përputhet me Google Cloud Console. Shto https://biochat-production-f6e0c7ce.up.railway.app/auth/google/callback te Authorized redirect URIs."
 };
 
 function authErrorMessage(code) {
@@ -4149,20 +4146,8 @@ function authErrorMessage(code) {
   if (code === "google_not_configured") {
     return `Google Sign-In nuk është konfiguruar në server. Vendos GOOGLE_CLIENT_ID dhe GOOGLE_CLIENT_SECRET në .env (lokalisht) ose te Variables në Railway dhe shto origjinën ${window.location.origin} te Authorized JavaScript origins / Authorized redirect URIs në Google Cloud Console.`;
   }
-  if (code === "apple_not_configured") {
-    return `Apple OAuth nuk është konfiguruar në server. Vendos APPLE_CLIENT_ID (Service ID), APPLE_TEAM_ID, APPLE_KEY_ID dhe APPLE_PRIVATE_KEY në .env (lokalisht) ose te Variables në Railway, dhe regjistro Return URL: ${origin}/auth/apple/callback`;
-  }
-  if (code === "apple_https_required") {
-    return "Apple Sign-In kërkon një Redirect URI HTTPS publik (p.sh. https://biochat-production-f6e0c7ce.up.railway.app/auth/apple/callback). Hape aplikacionin përmes URL-së HTTPS publike, jo http://localhost (vetëm zhvillim lokal).";
-  }
-  if (code === "apple_key_invalid") {
-    return "APPLE_PRIVATE_KEY nuk mund të lexohet si çelës privat .p8. Kontrollo që çelësi të jetë i plotë në .env / Railway Variables.";
-  }
   if (code === "google_failed") {
     return `Identifikimi me Google dështoi në server. Kontrollo GOOGLE_CLIENT_ID dhe që origjina ${window.location.origin} është te Authorized JavaScript origins në Google Cloud Console, pastaj provo përsëri.`;
-  }
-  if (code === "apple_failed") {
-    return "Identifikimi me Apple dështoi në server. Kontrollo Service ID, Team ID, Key ID, çelësin .p8 dhe Return URL në Apple Developer, pastaj provo përsëri.";
   }
   return "Identifikimi nuk u përfundua. Provo përsëri.";
 }
@@ -4193,37 +4178,7 @@ function providerSetupInfo(provider) {
       note: "Me GOOGLE_CLIENT_ID + GOOGLE_CLIENT_SECRET përdoret flow-i standard me redirect (/auth/google → /auth/google/callback). Pa GOOGLE_CLIENT_SECRET aktivizohet vetëm popup-i Google Identity Services (kërkon Authorized JavaScript origin)."
     };
   }
-  if (provider === "apple" && info.configured && info.httpsRequired) {
-    return {
-      title: "Apple Sign-In kërkon HTTPS",
-      intro: "Kredencialet e Apple janë të pranishme, por redirect URI aktual nuk është HTTPS. Apple nuk pranon Return URL pa HTTPS dhe domain të verifikuar.",
-      missing: [],
-      callback: `${apiOrigin().replace(/^http:/, "https:")}/auth/apple/callback (shembull)`,
-      callbackLabel: "Return URL që duhet të jetë HTTPS",
-      steps: [
-        "Hap aplikacionin përmes URL-së HTTPS publike (p.sh. https://biochat-production-f6e0c7ce.up.railway.app), jo përmes http://localhost.",
-        "Regjistro të njëjtin URL te Apple Developer → Certificates, Identifiers & Profiles → Services ID → Sign in with Apple → Return URLs.",
-        "Verifiko domain-in te Apple Developer → Services ID → Domains and Subdomains.",
-        "Rinis serverin ose ribëj deploy në Railway dhe provo përsëri."
-      ],
-      note: "Apple nuk lejon identifikim me http://localhost. Përdor URL-në HTTPS publike https://biochat-production-f6e0c7ce.up.railway.app ose domain-in e lidhur me shërbimin."
-    };
-  }
-  return {
-    title: "Konfigurimi i Apple Sign-In mungon",
-    intro: "Identifikimi me Apple është OAuth 2.0 i vërtetë dhe kërkon kredenciale në server. Nuk shfaqet asnjë hyrje e simuluar.",
-    missing: info.missing && info.missing.length ? info.missing : ["APPLE_CLIENT_ID", "APPLE_TEAM_ID", "APPLE_KEY_ID", "APPLE_PRIVATE_KEY"],
-    callback,
-    callbackLabel: "Return URL",
-    steps: [
-      `Në Apple Developer → Identifiers → Services ID: aktivizo "Sign in with Apple", shto domain-in (${callbackHost || "domain-in publik të aplikacionit"}) dhe regjistro Return URL të saktë si më poshtë.`,
-      "Verifiko domain-in te Apple Developer → Services ID → Domains and Subdomains. Shkarko file-in apple-developer-domain-association.txt dhe vendose te public/apple-developer-domain-association.txt në projekt (ose vendos përmbajtjen te APPLE_DOMAIN_ASSOCIATION në Railway).",
-      "Krijo një Key (.p8) me \"Sign in with Apple\" dhe shëno Key ID; shkarko çelësin një herë.",
-      "Vendos APPLE_CLIENT_ID (Service ID), APPLE_TEAM_ID, APPLE_KEY_ID dhe APPLE_PRIVATE_KEY (përmbajtja e .p8) në .env lokalisht ose te Variables në Railway.",
-      "Në production Return URL ndjek hostin që hap aplikacionin (në prodhim: https://biochat-production-f6e0c7ce.up.railway.app/auth/apple/callback). Mos vendos APPLE_REDIRECT_URI me host tjetër; nëse e vendos, duhet të përputhet me hostin aktual."
-    ],
-    note: "APPLE_PRIVATE_KEY duhet të jetë çelësi .p8 i plotë (me -----BEGIN PRIVATE KEY----- dhe -----END PRIVATE KEY-----). Në Railway mund të ruhet me rreshta të shpëtuar \\n. Apple nuk lejon http://localhost për Return URL."
-  };
+  return providerSetupInfo("google");
 }
 
 function showProviderSetupModal(provider) {
@@ -4401,7 +4356,7 @@ function openAuthModal(options = {}) {
   wrapper.appendChild(el("p", {
     class: "auth-sub",
     text: gate
-      ? "Për të dërguar mesazhin te AI, identifikohu me Google ose Apple. Mund ta mbyllësh këtë dritare dhe të vazhdosh shfletimin; mesazhi yt mbetet në fushë."
+      ? "Për të dërguar mesazhin te AI, identifikohu me Google. Mund ta mbyllësh këtë dritare dhe të vazhdosh shfletimin; mesazhi yt mbetet në fushë."
       : "Identifikohu për t'i lidhur bisedat me llogarinë tënde. Bisedat e vizitorit mbeten të ndara dhe nuk kalojnë automatikisht në llogari."
   }));
 
@@ -4421,14 +4376,7 @@ function openAuthModal(options = {}) {
   if (googleGisReady) wrapper.appendChild(googleSlot);
   wrapper.appendChild(googleButton);
 
-  const appleButton = el("button", { type: "button", class: "provider-btn apple", id: "auth-apple" });
-  appleButton.innerHTML =
-    '<svg class="provider-logo" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" stroke="none" d="M16.37 12.65c-.02-2.2 1.8-3.26 1.88-3.31-1.02-1.5-2.62-1.7-3.19-1.72-1.36-.14-2.65.8-3.34.8-.69 0-1.75-.78-2.88-.76-1.48.02-2.85.86-3.61 2.19-1.54 2.67-.39 6.62 1.11 8.79.73 1.06 1.61 2.25 2.76 2.21 1.11-.04 1.53-.72 2.87-.72s1.72.72 2.89.7c1.19-.02 1.95-1.08 2.68-2.15.84-1.23 1.19-2.42 1.21-2.48-.03-.01-2.32-.89-2.34-3.55zM14.14 5.94c.61-.74 1.02-1.77.91-2.79-.88.04-1.94.59-2.57 1.33-.56.65-1.06 1.7-.93 2.7.98.08 1.98-.5 2.59-1.24z"/></svg>' +
-    '<span>Continue with Apple</span>';
-  appleButton.addEventListener("click", () => startOAuth("apple"));
-  wrapper.appendChild(appleButton);
-
-  wrapper.appendChild(el("p", { class: "auth-note", text: "Mund të vazhdosh edhe si vizitor pa u identifikuar. Identifikimi bëhet vetëm me Google ose Apple OAuth; Bio Chat nuk ruan fjalëkalime." }));
+  wrapper.appendChild(el("p", { class: "auth-note", text: "Mund të vazhdosh edhe si vizitor pa u identifikuar. Identifikimi bëhet vetëm me Google OAuth; Bio Chat nuk ruan fjalëkalime." }));
 
   const links = el("div", { class: "auth-links" });
   const privacy = el("button", { type: "button", class: "link-btn", text: "Privacy Policy", onClick: () => openPolicyModal("privacy") });
@@ -4489,17 +4437,11 @@ async function startOAuth(provider) {
     return;
   }
 
-  if (provider === "apple" && info.httpsRequired) {
-    showProviderSetupModal("apple");
-    authFlowInProgress = false;
-    return;
-  }
   window.location.href = apiUrl(`/auth/${provider}?returnTo=${encodeURIComponent(returnTo)}`);
 }
 
 function providerLabel(provider) {
   if (provider === "google") return "Google";
-  if (provider === "apple") return "Apple";
   return "Lokale";
 }
 
@@ -5144,7 +5086,7 @@ function buildAccountSection(panel) {
   });
   const emailRow = settingRow(
     "Email",
-    user ? "Vjen nga ofruesi i identitetit (Google/Apple) dhe nuk ndryshohet në Bio Chat." : "Email nuk ruhet për vizitorët; jepet vetëm pas identifikimit me Google/Apple.",
+    user ? "Vjen nga ofruesi i identitetit (Google) dhe nuk ndryshohet në Bio Chat." : "Email nuk ruhet për vizitorët; jepet vetëm pas identifikimit me Google.",
     emailInput
   );
 
@@ -5180,7 +5122,7 @@ function buildAccountSection(panel) {
 
   const statusDescription = user
     ? `E identifikuar me ${providerLabel(user.provider)}${user.email ? ` (${user.email})` : ""}. Sesioni ruhet në cookie httpOnly të nënshkruar dhe skadon pas 7 ditësh ose pas Sign out.`
-    : "Vizitor (Guest). Bisedat, projektet, memoria dhe udhëzimet ruhen në këtë shfletues nën hapësirën e vizitorit dhe nuk shfaqen si llogari e identifikuar. Për t'i lidhur me një llogari, identifikohu me Google ose Apple.";
+    : "Vizitor (Guest). Bisedat, projektet, memoria dhe udhëzimet ruhen në këtë shfletues nën hapësirën e vizitorit dhe nuk shfaqen si llogari e identifikuar. Për t'i lidhur me një llogari, identifikohu me Google.";
   const statusActions = el("div", { class: "inline-control" });
   if (user) statusActions.appendChild(makeButton("Sign out", "danger small", () => signOut()));
   else statusActions.appendChild(makeButton("Sign in", "primary small", () => openAuthModal()));
@@ -5471,7 +5413,7 @@ function buildDataSection(panel) {
       settingRow(
         authSession.user ? "Fshi llogarinë lokale dhe të dhënat" : "Fshi llogarinë lokale (vizitor) dhe të dhënat",
         authSession.user
-          ? "Fshin të gjitha të dhënat e ruajtura lokalisht për këtë llogari në këtë shfletues dhe të shkëput nga sesioni. Bisedat në server mbeten. Llogaria te Google/Apple/OpenAI nuk fshihet."
+          ? "Fshin të gjitha të dhënat e ruajtura lokalisht për këtë llogari në këtë shfletues dhe të shkëput nga sesioni. Bisedat në server mbeten. Llogaria te Google/OpenAI nuk fshihet."
           : "Fshin të gjitha bisedat, projektet, memorien, imazhet, profilin dhe udhëzimet e vizitorit nga ky shfletues. Preferencat e pajisjes (tema, gjuha) mbeten.",
         makeButton("Fshi të dhënat", "danger", () => {
           openConfirmDialog({
@@ -5495,7 +5437,6 @@ function buildSecuritySection(panel) {
 
   const providers = authSession.providers || {};
   const googleStatus = providers.google?.configured ? "I konfiguruar në server" : "I pakonfiguruar në server";
-  const appleStatus = providers.apple?.configured ? "I konfiguruar në server" : "I pakonfiguruar në server";
 
   const signOutWrap = el("div", { class: "inline-control" });
   if (user) signOutWrap.appendChild(makeButton("Sign out", "danger small", () => signOut()));
@@ -5514,12 +5455,11 @@ function buildSecuritySection(panel) {
       settingRow(
         "Fjalëkalimi",
         user
-          ? "Bio Chat nuk ruan asnjë fjalëkalim. Fjalëkalimi menaxhohet nga ofruesi i identitetit (Google ose Apple)."
-          : "Llogaria lokale e vizitorit nuk ka fjalëkalim. Për identifikim të sigurt përdor Google ose Apple OAuth.",
+          ? "Bio Chat nuk ruan asnjë fjalëkalim. Fjalëkalimi menaxhohet nga ofruesi i identitetit (Google)."
+          : "Llogaria lokale e vizitorit nuk ka fjalëkalim. Për identifikim të sigurt përdor Google OAuth.",
         el("span", { class: "status-pill", text: user ? "OAuth" : "Pa fjalëkalim" })
       ),
-      settingRow("Google OAuth", "Identifikim me Google OAuth 2.0 (ridrejtim te Google dhe verifikim në server).", el("span", { class: `status-pill${providers.google?.configured ? " ok" : ""}`, text: googleStatus })),
-      settingRow("Apple OAuth", "Identifikim me Apple (Service ID + çelës .p8 në server; kërkon HTTPS).", el("span", { class: `status-pill${providers.apple?.configured ? " ok" : ""}`, text: appleStatus }))
+      settingRow("Google OAuth", "Identifikim me Google OAuth 2.0 (ridrejtim te Google dhe verifikim në server).", el("span", { class: `status-pill${providers.google?.configured ? " ok" : ""}`, text: googleStatus }))
     )
   );
 
@@ -5593,40 +5533,39 @@ const POLICY_DOCS = {
       {
         heading: "1. Të dhënat që ruhen në pajisjen tënde",
         paragraphs: [
-          "Bio Chat ruan në localStorage të këtij shfletuesi: bisedat, projektet, memorien, historikun e imazheve, preferencat, profilin lokal (emri i shfaqur dhe foto e përmasuar) dhe udhëzimet e personalizuara.",
-          "Për përdoruesit e identifikuar, këto të dhëna ruhen nën një hapësirë të veçantë të lidhur me llogarinë; vizitorët kanë hapësirën e tyre. Bisedat e vizitorit nuk kalojnë automatikisht në llogari."
+          "Bio Chat ruan në localStorage të këtij shfletuesi preferencat, profilin lokal (emri i shfaqur dhe foto e përmasuar) dhe, për vizitorët, bisedat, projektet, memorien, historikun e imazheve dhe udhëzimet e personalizuara.",
+          "Për përdoruesit e identifikuar, bisedat, përgjigjet, imazhet e gjeneruara dhe historiku ruhen në bazë të dhënash në server për llogarinë e tyre; vizitorët kanë hapësirën e tyre lokale. Bisedat e vizitorit nuk kalojnë automatikisht në llogari."
         ]
       },
       {
         heading: "2. Të dhënat e dërguara serverit dhe OpenAI",
         paragraphs: [
           "Kur dërgoni një mesazh, serveri Bio Chat i përcjell API-t të OpenAI mesazhet e bisedës, imazhet ose dokumentet e bashkangjitura, elementet e memories (nëse memoria është aktive), gjuhën e zgjedhur, stilin e përgjigjeve dhe udhëzimet e personalizuara, vetëm për të gjeneruar përgjigjen ose imazhin e kërkuar.",
-          "Serveri nuk ruan bisedat, imazhet e gjeneruara apo dokumentet në një bazë të dhënash. Përpunimi nga OpenAI mbulohet nga politikat e OpenAI."
+          "Për përdoruesit e identifikuar, serveri ruan bisedat, përgjigjet dhe imazhet e gjeneruara në bazë të dhënash për llogarinë e tyre; vizitorit nuk i ruhen në server. Përpunimi nga OpenAI mbulohet nga politikat e OpenAI."
         ]
       },
       {
-        heading: "3. Identifikimi (Google / Apple OAuth)",
+        heading: "3. Identifikimi (Google OAuth)",
         paragraphs: [
-          "Kur identifikoheni me Google ose Apple, serveri merr nga ofruesi emrin, emailin dhe (për Google) foton e profilit, dhe krijon një cookie sesioni httpOnly të nënshkruar nga serveri. Cookie përmban identifikuesin e llogarisë, ofruesin, emrin, emailin dhe foton.",
-          "Bio Chat nuk ruan fjalëkalime dhe nuk merr fjalëkalimin tuaj të Google ose Apple. Serveri përdor çelësat OAuth vetëm për shkëmbimin e kodit të autorizimit."
+          "Kur identifikoheni me Google, serveri merr nga Google emrin, emailin dhe foton e profilit, dhe krijon një cookie sesioni httpOnly të nënshkruar nga serveri. Cookie përmban identifikuesin e llogarisë, ofruesin, emrin, emailin dhe foton.",
+          "Bio Chat nuk ruan fjalëkalime dhe nuk merr fjalëkalimin tuaj të Google. Serveri përdor çelësat OAuth vetëm për shkëmbimin e kodit të autorizimit."
         ]
       },
       {
         heading: "4. Palët e treta dhe kërkesat e rrjetit",
         paragraphs: [
-          "OpenAI: përpunon kërkesat e chat-it dhe të gjenerimit të imazheve. Google Fonts: faqja ngarkon fontin Manrope nga fonts.googleapis.com. Google Identity / Apple: vetëm kur zgjidhni identifikimin përkatës.",
+          "OpenAI: përpunon kërkesat e chat-it dhe të gjenerimit të imazheve. Google Fonts: faqja ngarkon fontin Manrope nga fonts.googleapis.com. Google OAuth: vetëm kur zgjidhni identifikimin me Google.",
           "Nuk ka reklama, rrjet sociale të integruara ose gjurmues të palëve të treta në kodin e Bio Chat."
         ],
         links: [
           { label: "Politika e privatësisë e OpenAI", href: "https://openai.com/policies/privacy-policy/" },
-          { label: "Privatësia e Google", href: "https://policies.google.com/privacy" },
-          { label: "Privatësia e Apple", href: "https://www.apple.com/legal/privacy/" }
+          { label: "Privatësia e Google", href: "https://policies.google.com/privacy" }
         ]
       },
       {
         heading: "5. Kontrolli dhe fshirja e të dhënave",
         paragraphs: [
-          "Në Settings → DATA CONTROLS mund të shikoni përmbledhjen, të eksportoni bisedat në JSON, të fshini të gjitha bisedat ose të fshini llogarinë/të dhënat lokale. Fshirja e llogarisë lokale nuk fshin llogarinë tuaj te Google, Apple ose OpenAI.",
+          "Në Settings → DATA CONTROLS mund të shikoni përmbledhjen, të eksportoni bisedat në JSON, të fshini të gjitha bisedat ose të fshini llogarinë/të dhënat lokale. Fshirja e llogarisë lokale nuk fshin llogarinë tuaj te Google ose OpenAI.",
           "Mund të dilni nga llogaria në çdo moment (Sign out); kjo fshin cookie-n e sesionit në këtë shfletues. Pastrimi i të dhënave të sajtit në shfletues fshin të gjitha të dhënat lokale."
         ]
       }
@@ -5656,7 +5595,7 @@ const POLICY_DOCS = {
       {
         heading: "4. Llogaria dhe të dhënat lokale",
         paragraphs: [
-          "Mund të përdorni Bio Chat si vizitor ose të identifikoheni me Google/Apple OAuth. Ju jeni përgjegjës për pajisjen dhe shfletuesin ku ruhen të dhënat lokale.",
+          "Mund të përdorni Bio Chat si vizitor ose të identifikoheni me Google OAuth. Ju jeni përgjegjës për pajisjen dhe shfletuesin ku ruhen të dhënat lokale.",
           "Llogaria lokale është ruajtja e të dhënave në këtë shfletues; fshirja e saj nuk fshin llogarinë tuaj te ofruesit e identifikimit ose te OpenAI."
         ]
       },
@@ -5680,10 +5619,10 @@ const POLICY_DOCS = {
         heading: "Pyetje të shpeshta",
         paragraphs: [
           "Pse nuk marr përgjigje nga AI? — Kontrolloni që OPENAI_API_KEY dhe modelet (FAST_MODEL, THINKING_MODEL, PRO_MODEL) janë konfiguruar në server (.env lokalisht ose Variables në Railway) dhe që llogaria OpenAI ka akses/billing.",
-          "Ku ruhen bisedat e mia? — Vetëm në këtë shfletues (localStorage), të ndara sipas llogarisë ose vizitorit. Serveri nuk ruan biseda.",
+          "Ku ruhen bisedat e mia? — Për llogaritë e identifikuara ato ruhen në bazë të dhënash në server; vizitorit vetëm në këtë shfletues (localStorage).",
           "Si t'i fshij të dhënat? — Settings → DATA CONTROLS → Fshi bisedat ose Fshi të dhënat. Për të shkëputur llogarinë: Sign out.",
           "Si të ndryshoj gjuhën ose stilin e përgjigjeve? — Settings → GENERAL (gjuha) dhe Settings → PERSONALIZATION (stili, udhëzimet e personalizuara, memoria).",
-          "Pse butoni Google/Apple nuk identifikohet? — Kredencialet OAuth duhet të vendosen në server; shihni konfigurimin më poshtë. Pa to, Bio Chat shfaq një mesazh konfigurimi dhe nuk simulon hyrje."
+          "Pse butoni Google nuk identifikohet? — Kredencialet OAuth duhet të vendosen në server; shihni konfigurimin më poshtë. Pa to, Bio Chat shfaq një mesazh konfigurimi dhe nuk simulon hyrje."
         ]
       },
       {
@@ -5693,8 +5632,7 @@ const POLICY_DOCS = {
           { label: "OpenAI Help Center", href: "https://help.openai.com" },
           { label: "OpenAI Status", href: "https://status.openai.com" },
           { label: "OpenAI API Keys", href: "https://platform.openai.com/api-keys" },
-          { label: "Google Cloud Credentials", href: "https://console.cloud.google.com/apis/credentials" },
-          { label: "Apple Developer Identifiers", href: "https://developer.apple.com/account/resources/identifiers/list" }
+          { label: "Google Cloud Credentials", href: "https://console.cloud.google.com/apis/credentials" }
         ]
       }
     ]
@@ -5717,13 +5655,12 @@ function buildHelpActions() {
   const providers = authSession.providers || {};
   box.appendChild(
     el("p", {
-      text: `Identifikimi: Google — ${providers.google?.configured ? "i konfiguruar" : "i pakonfiguruar"}; Apple — ${providers.apple?.configured ? "i konfiguruar" : "i pakonfiguruar"}.`
+      text: `Identifikimi: Google — ${providers.google?.configured ? "i konfiguruar" : "i pakonfiguruar"}.`
     })
   );
 
   const actions = el("div", { class: "inline-control" });
   actions.appendChild(makeButton("Konfigurimi i Google", "ghost small", () => showProviderSetupModal("google")));
-  actions.appendChild(makeButton("Konfigurimi i Apple", "ghost small", () => showProviderSetupModal("apple")));
   actions.appendChild(makeButton("Hap cilësimet", "primary small", () => openSettingsModal("general")));
   box.appendChild(actions);
   return box;

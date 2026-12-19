@@ -703,8 +703,17 @@ app.post("/api/chat", requireAuth, async (req, res) => {
 
     // Language detection rule: always follow the language of the user's most
     // recent message, regardless of the UI/settings language or earlier turns.
+    // Explicit notes for Albanian (short/informal/dialectal forms) prevent the
+    // model from drifting to English after English context or ambiguous replies.
     const languageLine =
-      "Always detect the language of the user's most recent message and write your reply in that same language. " +
+      "Always detect the language of the user's most recent message and write your entire reply in that same language. " +
+      "Albanian uses Latin letters and is often typed without diacritics or in informal/dialectal forms " +
+      "(for example 'qysh', 'muj', 'spo kap', 'ma thuaj', 'bre', 'hajde', 'nje', 'eshte', 'cfare', 'kurgjo'); " +
+      "always recognize these as Albanian and reply in Albanian. " +
+      "Short Albanian words and continuations such as 'vazhdo', 'po', 'mire', 'hajde', 'ma shpjego' or 'me shume' are Albanian: " +
+      "when the user's latest message is Albanian, reply in Albanian even if earlier messages or assistant replies were in English. " +
+      "If the latest message is too short or ambiguous to identify a language (for example a single 'ok', 'thanks' or an emoji), " +
+      "keep the language of the user's most recent clear message instead of switching. " +
       "If the latest message mixes multiple languages, mirror its dominant language or natural mix. " +
       "If the user explicitly asks for a translation, a specific language, or to switch languages, obey that request even when it differs from the message language. " +
       "Never force English or any fixed language, and preserve the conversation context across language switches.";

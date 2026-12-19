@@ -133,7 +133,7 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.json({ limit: "20mb" }));
+app.use(express.json({ limit: "32mb" }));
 app.use(express.static(path.join(__dirname, "public")));
 // API responses (models, chat, image) are dynamic and must never be cached by
 // the browser or an intermediate proxy.
@@ -162,12 +162,19 @@ const MODEL_DESCRIPTIONS = {
 };
 
 const ALLOWED_IMAGE_MIME = new Set(["image/jpeg", "image/png", "image/webp"]);
-const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const MAX_DOCUMENT_BYTES = 10 * 1024 * 1024;
 const MAX_DOCUMENT_CHARS = 60000;
 const MAX_MEMORY_ITEMS = 20;
 const MAX_MEMORY_CHARS = 500;
-const IMAGE_SIZES = new Set(["1024x1024", "1024x1536", "1536x1024", "auto"]);
+const IMAGE_DEFAULT_SIZE = "1024x1024";
+const IMAGE_MAX_COUNT = 4;
+const IMAGE_FORMATS = ["png", "jpeg", "webp"];
+const IMAGE_FORMAT_MIME = { png: "image/png", jpeg: "image/jpeg", webp: "image/webp" };
+const IMAGE_QUALITIES_BASE = ["auto", "low", "medium", "high"];
+const IMAGE_QUALITIES_EXTENDED = ["auto", "low", "medium", "high", "xhigh", "max"];
+const IMAGE_BACKGROUNDS = ["auto", "transparent", "opaque"];
+const IMAGE_PRESET_SIZES = ["auto", "1024x1024", "1536x1024", "1024x1536", "2048x2048", "2048x1152", "3840x2160", "2160x3840"];
 
 // Real OpenAI keys start with "sk-" and are long random strings. Rejecting
 // placeholder / truncated values here gives the user an honest "not
@@ -223,8 +230,8 @@ function getModel(mode) {
 }
 
 function getImageModel() {
-  const model = String(process.env.IMAGE_MODEL || "gpt-image-2").trim();
-  if (!model || model.startsWith("model-id-")) return "gpt-image-2";
+  const model = String(process.env.IMAGE_MODEL || "gpt-image-2.6-sunburst").trim();
+  if (!model || model.startsWith("model-id-")) return "gpt-image-2.6-sunburst";
   return model;
 }
 
@@ -302,7 +309,7 @@ function parseImagePayload(image) {
   }
   if (mime && mime !== dataMime) throw validationError("Formati i imazhit nuk përputhet me përmbajtjen.");
   const bytes = Buffer.byteLength(base64, "base64");
-  if (bytes > MAX_IMAGE_BYTES) throw validationError("Imazhi është shumë i madh (max 5MB).");
+  if (bytes > MAX_IMAGE_BYTES) throw validationError("Imazhi është shumë i madh (max 20MB).");
   const head = Buffer.from(base64.slice(0, 32), "base64");
   const isJpeg = head.length >= 3 && head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff;
   const isPng =
@@ -471,17 +478,128 @@ function logError(label, error) {
   console.error(`[${label}] status=${status} type=${type} code=${code} message=${message}`);
 }
 
+function imageModelSupportsExtendedQuality(model) {
+  return /^gpt-image-(2\.[5-9]|[3-9]|1[0-9])/i.test(String(model || "").trim());
+}
+
+function imageModelCapabilities(model) {
+  return {
+    sizes: IMAGE_PRESET_SIZES.slice(),
+    qualities: (imageModelSupportsExtendedQuality(model) ? IMAGE_QUALITIES_EXTENDED : IMAGE_QUALITIES_BASE).slice(),
+    formats: IMAGE_FORMATS.slice(),
+    backgrounds: IMAGE_BACKGROUNDS.slice(),
+    maxCount: IMAGE_MAX_COUNT,
+    defaultSize: IMAGE_DEFAULT_SIZE,
+    defaultQuality: "auto",
+    defaultFormat: "png"
+  };
+}
+
+function normalizeImageSize(raw) {
+  const value = String(raw == null ? "" : raw).trim().toLowerCase();
+  if (!value) return IMAGE_DEFAULT_SIZE;
+  if (value === "auto") return "auto";
+  const match = value.match(/^(\d{2,5})x(\d{2,5})$/);
+  if (!match) return IMAGE_DEFAULT_SIZE;
+  const width = Number(match[1]);
+  const height = Number(match[2]);
+  const ratio = Math.max(width, height) / Math.max(1, Math.min(width, height));
+  const pixels = width * height;
+  const valid =
+    width > 0 && height > 0 &&
+    width <= 3840 && height <= 3840 &&
+    width % 16 === 0 && height % 16 === 0 &&
+    ratio <= 3 &&
+    pixels >= 655360 && pixels <= 8294400;
+  return valid ? `${width}x${height}` : IMAGE_DEFAULT_SIZE;
+}
+
+function normalizeImageQuality(raw, model) {
+  const allowed = imageModelCapabilities(model).qualities;
+  const value = String(raw == null ? "" : raw).trim().toLowerCase();
+  return allowed.includes(value) ? value : "auto";
+}
+
+function normalizeImageFormat(raw) {
+  let value = String(raw == null ? "" : raw).trim().toLowerCase();
+  if (value === "jpg") value = "jpeg";
+  return IMAGE_FORMATS.includes(value) ? value : "png";
+}
+
+function normalizeImageCount(raw) {
+  if (raw === undefined || raw === null || raw === "") return 1;
+  const count = Number(raw);
+  if (!Number.isInteger(count) || count < 1 || count > IMAGE_MAX_COUNT) {
+    throw validationError(`Numri i imazheve duhet të jetë midis 1 dhe ${IMAGE_MAX_COUNT}.`);
+  }
+  return count;
+}
+
+function normalizeOutputCompression(raw, format) {
+  if (format === "png" || raw === undefined || raw === null || raw === "") return undefined;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 0 || value > 100) {
+    throw validationError("output_compression duhet të jetë midis 0 dhe 100.");
+  }
+  return value;
+}
+
+function normalizeImageBackground(raw, format) {
+  const value = String(raw == null ? "" : raw).trim().toLowerCase();
+  if (!value || !IMAGE_BACKGROUNDS.includes(value)) return "";
+  if (value === "transparent" && format === "jpeg") {
+    throw validationError("Sfond transparent kërkon output_format png ose webp.");
+  }
+  return value;
+}
+
+function buildImageRequestOptions(body, model) {
+  const source = body && typeof body === "object" ? body : {};
+  const size = normalizeImageSize(source.size);
+  const quality = normalizeImageQuality(source.quality, model);
+  const format = normalizeImageFormat(source.output_format !== undefined ? source.output_format : source.outputFormat !== undefined ? source.outputFormat : source.format);
+  const count = normalizeImageCount(source.n !== undefined ? source.n : source.count);
+  const outputCompression = normalizeOutputCompression(source.output_compression !== undefined ? source.output_compression : source.outputCompression, format);
+  const background = normalizeImageBackground(source.background, format);
+  return { size, quality, format, count, outputCompression, background };
+}
+
+function buildImageResponse(result, model, options) {
+  const mime = IMAGE_FORMAT_MIME[options.format] || "image/png";
+  const items = (Array.isArray(result?.data) ? result.data : [])
+    .map((data) => {
+      const url = data?.url || (data?.b64_json ? `data:${mime};base64,${data.b64_json}` : "");
+      if (!url) return null;
+      const item = { url, revisedPrompt: data?.revised_prompt || "" };
+      return item;
+    })
+    .filter(Boolean);
+  if (!items.length) return null;
+  return {
+    images: items,
+    url: items[0].url,
+    revisedPrompt: items[0].revisedPrompt || "",
+    model,
+    size: options.size,
+    quality: options.quality,
+    format: options.format,
+    count: items.length
+  };
+}
+
 app.get("/api/models", (req, res) => {
   const models = publicModels();
   const apiKeyConfigured = !!getApiKey();
   const imageModel = getImageModel();
+  const imageCapabilities = imageModelCapabilities(imageModel);
   res.json({
     provider: "openai",
     apiKeyConfigured,
     image: {
       model: imageModel,
       configured: apiKeyConfigured && !!imageModel,
-      reason: apiKeyConfigured ? "" : apiKeyProblemMessage()
+      reason: apiKeyConfigured ? "" : apiKeyProblemMessage(),
+      ...imageCapabilities
     },
     models
   });
@@ -653,7 +771,8 @@ app.post("/api/chat", async (req, res) => {
 
 app.post("/api/image", async (req, res) => {
   try {
-    const { prompt, size, mode } = req.body || {};
+    const body = req.body || {};
+    const { prompt, mode } = body;
 
     if (typeof mode !== "undefined" && mode !== "image") {
       return res.status(400).json({ error: "Modalitet i pavlefshëm për gjenerimin e imazhit." });
@@ -670,29 +789,91 @@ app.post("/api/image", async (req, res) => {
     // Image generation is slower than chat and must not be retried blindly
     // (each attempt is billed), so give it a longer timeout and no retries.
     const ai = getClient({
-      timeout: positiveInt(process.env.IMAGE_TIMEOUT_MS, 180000),
+      timeout: positiveInt(process.env.IMAGE_TIMEOUT_MS, 300000),
       maxRetries: 0
     });
-    const selectedSize = IMAGE_SIZES.has(size) ? size : "1024x1024";
     const model = getImageModel();
-    const result = await ai.images.generate({
+    const options = buildImageRequestOptions(body, model);
+    const payload = {
       model,
       prompt: cleanPrompt,
-      size: selectedSize,
-      n: 1
-    });
+      size: options.size,
+      n: options.count,
+      quality: options.quality,
+      output_format: options.format
+    };
+    if (options.outputCompression !== undefined) payload.output_compression = options.outputCompression;
+    if (options.background) payload.background = options.background;
 
-    const data = Array.isArray(result?.data) ? result.data[0] : null;
-    const url = data?.url || (data?.b64_json ? `data:image/png;base64,${data.b64_json}` : "");
-    const revisedPrompt = data?.revised_prompt || "";
-
-    if (!url) {
+    const result = await ai.images.generate(payload);
+    const response = buildImageResponse(result, model, options);
+    if (!response) {
       return res.status(502).json({ error: "API nuk ktheu imazh. Kontrollo IMAGE_MODEL dhe aksesin e llogarisë." });
     }
-
-    res.json({ url, revisedPrompt, model, size: selectedSize });
+    res.json(response);
   } catch (error) {
     logError("AI_IMAGE", error);
+    const safe = safeError(error);
+    res.status(safe.status).json({ error: safe.message });
+  }
+});
+
+app.post("/api/image/edit", async (req, res) => {
+  try {
+    const body = req.body || {};
+    const { prompt, mode, image, name } = body;
+
+    if (typeof mode !== "undefined" && mode !== "image") {
+      return res.status(400).json({ error: "Modalitet i pavlefshëm për editimin e imazhit." });
+    }
+
+    const cleanPrompt = String(prompt || "").trim();
+    if (!cleanPrompt) {
+      return res.status(400).json({ error: "Udhëzimi për editimin e imazhit mungon." });
+    }
+    if (cleanPrompt.length > 4000) {
+      return res.status(400).json({ error: "Udhëzimi është shumë i gjatë (max 4000 karaktere)." });
+    }
+
+    const parsedImage = parseImagePayload(image);
+    if (!parsedImage) {
+      return res.status(400).json({ error: "Imazhi për editim mungon." });
+    }
+
+    const ai = getClient({
+      timeout: positiveInt(process.env.IMAGE_TIMEOUT_MS, 300000),
+      maxRetries: 0
+    });
+    const model = getImageModel();
+    const options = buildImageRequestOptions(body, model);
+
+    const base64 = parsedImage.dataUrl.split(",")[1] || "";
+    const bytes = Buffer.from(base64, "base64");
+    const extension = parsedImage.mime === "image/png" ? "png" : parsedImage.mime === "image/webp" ? "webp" : "jpg";
+    const originalName = String(name || `biochat-edit.${extension}`).trim();
+    const safeName = (originalName.replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 80) || `biochat-edit.${extension}`).replace(/\.[A-Za-z0-9]+$/, `.${extension}`);
+    const uploadFile = new File([bytes], safeName, { type: parsedImage.mime });
+
+    const payload = {
+      model,
+      image: uploadFile,
+      prompt: cleanPrompt,
+      n: options.count,
+      size: options.size,
+      quality: options.quality,
+      output_format: options.format
+    };
+    if (options.outputCompression !== undefined) payload.output_compression = options.outputCompression;
+    if (options.background) payload.background = options.background;
+
+    const result = await ai.images.edit(payload);
+    const response = buildImageResponse(result, model, options);
+    if (!response) {
+      return res.status(502).json({ error: "API nuk ktheu imazhin e editur. Provo një udhëzim tjetër." });
+    }
+    res.json({ ...response, edited: true });
+  } catch (error) {
+    logError("AI_IMAGE_EDIT", error);
     const safe = safeError(error);
     res.status(safe.status).json({ error: safe.message });
   }

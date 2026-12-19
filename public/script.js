@@ -195,6 +195,119 @@ function scopedRemove(key) {
   } catch {}
 }
 
+/* ---------- MEDIA STORE (IndexedDB) FOR GENERATED IMAGES ---------- */
+
+const MEDIA_DB_NAME = "biochat_media_v1";
+const MEDIA_STORE_NAME = "images";
+const MEDIA_MEMORY = new Map();
+let mediaDbPromise = null;
+
+function mediaScopeKey(id) {
+  return `${dataScope || "guest"}:${id}`;
+}
+function newMediaId() {
+  return `img-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+}
+function openMediaDb() {
+  if (mediaDbPromise) return mediaDbPromise;
+  mediaDbPromise = new Promise((resolve, reject) => {
+    try {
+      if (typeof indexedDB === "undefined") {
+        reject(new Error("IndexedDB unavailable"));
+        return;
+      }
+      const request = indexedDB.open(MEDIA_DB_NAME, 1);
+      request.onupgradeneeded = () => {
+        const db = request.result;
+        if (!db.objectStoreNames.contains(MEDIA_STORE_NAME)) db.createObjectStore(MEDIA_STORE_NAME);
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error || new Error("IndexedDB open failed"));
+    } catch (error) {
+      reject(error);
+    }
+  }).catch((error) => {
+    mediaDbPromise = null;
+    throw error;
+  });
+  return mediaDbPromise;
+}
+async function mediaPut(id, dataUrl) {
+  if (!id || !dataUrl) return false;
+  const key = mediaScopeKey(id);
+  MEDIA_MEMORY.set(key, dataUrl);
+  try {
+    const db = await openMediaDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(MEDIA_STORE_NAME, "readwrite");
+      tx.objectStore(MEDIA_STORE_NAME).put({ dataUrl, savedAt: Date.now() }, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error("IndexedDB put failed"));
+      tx.onabort = () => reject(tx.error || new Error("IndexedDB put aborted"));
+    });
+    return true;
+  } catch (error) {
+    console.warn("[Bio Chat] Media store fallback:", error?.message || error);
+    return false;
+  }
+}
+async function mediaGet(id) {
+  if (!id) return "";
+  const key = mediaScopeKey(id);
+  if (MEDIA_MEMORY.has(key)) return MEDIA_MEMORY.get(key);
+  try {
+    const db = await openMediaDb();
+    const value = await new Promise((resolve, reject) => {
+      const tx = db.transaction(MEDIA_STORE_NAME, "readonly");
+      const request = tx.objectStore(MEDIA_STORE_NAME).get(key);
+      request.onsuccess = () => resolve(request.result || null);
+      request.onerror = () => reject(request.error || new Error("IndexedDB get failed"));
+    });
+    if (value && typeof value.dataUrl === "string") {
+      MEDIA_MEMORY.set(key, value.dataUrl);
+      return value.dataUrl;
+    }
+  } catch (error) {
+    console.warn("[Bio Chat] Media get failed:", error?.message || error);
+  }
+  return "";
+}
+async function clearScopedMedia(scope) {
+  const prefix = `${scope || "guest"}:`;
+  for (const key of Array.from(MEDIA_MEMORY.keys())) {
+    if (key.startsWith(prefix)) MEDIA_MEMORY.delete(key);
+  }
+  try {
+    const db = await openMediaDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(MEDIA_STORE_NAME, "readwrite");
+      const store = tx.objectStore(MEDIA_STORE_NAME);
+      const request = store.openCursor();
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (!cursor) return;
+        if (String(cursor.key).startsWith(prefix)) cursor.delete();
+        cursor.continue();
+      };
+      request.onerror = () => reject(request.error || new Error("IndexedDB cursor failed"));
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error("IndexedDB clear failed"));
+    });
+  } catch {}
+}
+async function hydrateMedia(root) {
+  if (!root || typeof root.querySelectorAll !== "function") return;
+  const images = Array.from(root.querySelectorAll('img[data-media-id][data-media-pending="1"]'));
+  await Promise.all(images.map(async (img) => {
+    const id = img.getAttribute("data-media-id");
+    const url = await mediaGet(id);
+    if (!img.isConnected) return;
+    img.removeAttribute("data-media-pending");
+    if (url) img.src = url;
+    else img.dispatchEvent(new Event("error"));
+  }));
+}
+
 function normalizeConversations(value) {
   if (!Array.isArray(value)) return [];
   return value.filter((chat) => chat && typeof chat === "object" && Array.isArray(chat.messages));
@@ -220,7 +333,9 @@ function normalizeMemories(value) {
 
 function normalizeImageHistory(value) {
   if (!Array.isArray(value)) return [];
-  return value.filter((item) => item && typeof item.url === "string" && item.url).slice(0, 12);
+  return value
+    .filter((item) => item && typeof item === "object" && ((typeof item.url === "string" && item.url) || (typeof item.id === "string" && item.id)))
+    .slice(0, 12);
 }
 
 function normalizeProfile(value) {
@@ -254,8 +369,8 @@ let activeController = null;
 let activeTimeoutId = null;
 let activeTimedOut = false;
 const CHAT_REQUEST_TIMEOUT_MS = 150000;
-const IMAGE_REQUEST_TIMEOUT_MS = 210000;
-const STUDIO_REQUEST_TIMEOUT_MS = 210000;
+const IMAGE_REQUEST_TIMEOUT_MS = 300000;
+const STUDIO_REQUEST_TIMEOUT_MS = 300000;
 let pendingImage = null; // { dataUrl, mime, name }
 let pendingDocument = null; // { name, text, chars, truncated }
 let documentLoading = false;
@@ -339,16 +454,37 @@ function showToast(message, type = "info", timeout = 2800) {
 
 /* ---------- STORAGE WRITERS ---------- */
 
+function conversationsForStorage() {
+  return conversations.map((chat) => ({
+    ...chat,
+    messages: (chat.messages || []).map((message) => {
+      if (!message || typeof message !== "object") return message;
+      const copy = { ...message };
+      if (Array.isArray(copy.images) && copy.images.some((img) => img && typeof img.id === "string")) {
+        copy.images = copy.images.map((img) => {
+          if (!img || typeof img !== "object") return img;
+          return typeof img.url === "string" && /^data:/i.test(img.url) ? { ...img, url: "" } : img;
+        });
+        if (typeof copy.imageUrl === "string" && /^data:/i.test(copy.imageUrl)) copy.imageUrl = "";
+      }
+      if (copy.userImage && typeof copy.userImage === "object" && typeof copy.userImage.id === "string") {
+        if (typeof copy.userImage.url === "string" && /^data:/i.test(copy.userImage.url)) copy.userImage = { ...copy.userImage, url: "" };
+      }
+      return copy;
+    })
+  }));
+}
+
 function saveChats() {
   try {
-    scopedSet("minechat_chats", JSON.stringify(conversations));
+    scopedSet("minechat_chats", JSON.stringify(conversationsForStorage()));
     storageWarned = false;
     return true;
   } catch (error) {
     try {
-      // Text-only fallback: if generated image data URLs filled localStorage,
-      // persist the conversation text without the huge image payloads instead
-      // of losing the entire chat history. Live UI keeps showing the images.
+      // Legacy fallback: if any inline data URLs filled localStorage, persist
+      // the conversation text without the huge payloads instead of losing the
+      // entire chat history. New generated images are stored in IndexedDB by id.
       const compact = conversations.map((chat) => ({
         ...chat,
         messages: (chat.messages || []).map((message) => {
@@ -400,7 +536,12 @@ function saveMemories() {
 
 function saveImageHistory() {
   try {
-    scopedSet("minechat_image_history", JSON.stringify(imageHistory.slice(0, 12)));
+    const stored = imageHistory.slice(0, 12).map((item) => {
+      if (!item || typeof item !== "object") return item;
+      if (item.id && typeof item.url === "string" && /^data:/i.test(item.url)) return { ...item, url: "" };
+      return item;
+    });
+    scopedSet("minechat_image_history", JSON.stringify(stored));
     return true;
   } catch {
     return false;
@@ -1065,6 +1206,10 @@ function addMessage(role, content, options = {}) {
   const bubble = document.createElement("div");
   bubble.className = "bubble";
 
+  const imageItems = Array.isArray(options.images)
+    ? options.images.filter((item) => item && (item.url || item.id))
+    : (options.imageUrl ? [{ url: options.imageUrl, id: options.imageId || "" }] : []);
+
   if (options.loading) {
     const loading = document.createElement("div");
     loading.className = "loading-indicator";
@@ -1075,33 +1220,43 @@ function addMessage(role, content, options = {}) {
     dot.setAttribute("aria-hidden", "true");
     loading.appendChild(dot);
     bubble.appendChild(loading);
-  } else if (options.imageUrl) {
-    const wrap = document.createElement("div");
-    wrap.className = "generated-image-wrap";
-    const img = document.createElement("img");
-    img.src = options.imageUrl;
-    img.alt = content || "Imazh i gjeneruar";
-    img.className = "generated-image";
-    img.loading = "lazy";
-    wrap.appendChild(img);
-    const loadError = document.createElement("div");
-    loadError.className = "image-caption image-load-error";
-    loadError.setAttribute("role", "alert");
-    loadError.hidden = true;
-    loadError.textContent = "Imazhi nuk mund të shfaqet. Provo ta rigjenerosh ose hape në Image Studio.";
-    img.addEventListener("error", () => {
-      img.hidden = true;
-      loadError.hidden = false;
+  } else if (imageItems.length) {
+    const list = document.createElement("div");
+    list.className = "generated-images-list";
+    imageItems.forEach((item, index) => {
+      const wrap = document.createElement("div");
+      wrap.className = "generated-image-wrap";
+      const img = document.createElement("img");
+      if (item.url) img.src = item.url;
+      if (item.id) {
+        img.setAttribute("data-media-id", item.id);
+        if (!item.url) img.setAttribute("data-media-pending", "1");
+      }
+      img.alt = content || "Imazh i gjeneruar";
+      img.className = "generated-image";
+      img.loading = "lazy";
+      wrap.appendChild(img);
+      const loadError = document.createElement("div");
+      loadError.className = "image-caption image-load-error";
+      loadError.setAttribute("role", "alert");
+      loadError.hidden = true;
+      loadError.textContent = "Imazhi nuk mund të shfaqet. Provo ta rigjenerosh ose hape në Image Studio.";
+      img.addEventListener("error", () => {
+        img.hidden = true;
+        loadError.hidden = false;
+      });
+      if (content && index === 0) {
+        const cap = document.createElement("div");
+        cap.className = "image-caption";
+        cap.textContent = content;
+        wrap.appendChild(cap);
+      }
+      wrap.appendChild(loadError);
+      list.appendChild(wrap);
     });
-    if (content) {
-      const cap = document.createElement("div");
-      cap.className = "image-caption";
-      cap.textContent = content;
-      wrap.appendChild(cap);
-    }
-    wrap.appendChild(loadError);
-    bubble.appendChild(wrap);
+    bubble.appendChild(list);
     appendDocumentNote(bubble, options.documentName);
+    void hydrateMedia(bubble);
   } else if (options.imageOmitted) {
     const wrap = document.createElement("div");
     wrap.className = "generated-image-wrap";
@@ -1116,15 +1271,20 @@ function addMessage(role, content, options = {}) {
     appendDocumentNote(bubble, options.documentName);
   } else if (role === "user") {
     const text = content || "";
-    if (options.userImageUrl || options.userImageNote) {
+    if (options.userImageUrl || options.userImageId || options.userImageNote) {
       const wrap = document.createElement("div");
       wrap.className = "user-image-wrap";
-      if (options.userImageUrl) {
+      if (options.userImageUrl || options.userImageId) {
         const img = document.createElement("img");
-        img.src = options.userImageUrl;
+        if (options.userImageUrl) img.src = options.userImageUrl;
+        if (options.userImageId) {
+          img.setAttribute("data-media-id", options.userImageId);
+          if (!options.userImageUrl) img.setAttribute("data-media-pending", "1");
+        }
         img.alt = "Imazhi i dërguar";
         img.className = "user-image";
         wrap.appendChild(img);
+        if (options.userImageId) void hydrateMedia(wrap);
       } else {
         const note = document.createElement("div");
         note.className = "image-caption";
@@ -1157,9 +1317,9 @@ function addMessage(role, content, options = {}) {
   const actions = document.createElement("div");
   actions.className = "message-actions";
   if (!options.loading) {
-    actions.appendChild(createCopyButton(() => options.imageUrl || content));
+    actions.appendChild(createCopyButton(() => content));
 
-    if (role === "assistant" && !options.error && !options.imageUrl && !options.stopped && typeof content === "string" && content.trim()) {
+    if (role === "assistant" && !options.error && !imageItems.length && !options.stopped && typeof content === "string" && content.trim()) {
       actions.appendChild(
         createActionButton({
           label: "Dëgjo",
@@ -1183,17 +1343,35 @@ function addMessage(role, content, options = {}) {
       );
     }
 
-    if (options.imageUrl) {
+    if (imageItems.length) {
       const baseName = sanitizeFilename(options.imagePrompt || "biochat-image");
-      actions.appendChild(
-        createActionButton({
-          label: "Shkarko",
-          iconSvg: ICONS.download,
-          title: "Shkarko imazhin",
-          ariaLabel: "Shkarko imazhin",
-          onClick: () => downloadImage(options.imageUrl, `${baseName}.png`)
-        })
-      );
+      imageItems.forEach((item, index) => {
+        const suffix = imageItems.length > 1 ? ` ${index + 1}` : "";
+        actions.appendChild(
+          createActionButton({
+            label: `Shkarko${suffix}`,
+            iconSvg: ICONS.download,
+            title: "Shkarko imazhin",
+            ariaLabel: "Shkarko imazhin",
+            onClick: async () => {
+              const url = item.url || (item.id ? await mediaGet(item.id) : "");
+              if (url) downloadImage(url, `${baseName}${imageItems.length > 1 ? `-${index + 1}` : ""}.png`);
+            }
+          })
+        );
+      });
+      imageItems.forEach((item, index) => {
+        const suffix = imageItems.length > 1 ? ` ${index + 1}` : "";
+        actions.appendChild(
+          createActionButton({
+            label: `Edito${suffix}`,
+            iconSvg: ICONS.image,
+            title: "Edito këtë imazh",
+            ariaLabel: "Edito këtë imazh",
+            onClick: () => beginImageEdit(item)
+          })
+        );
+      });
       actions.appendChild(
         createActionButton({
           label: "Studio",
@@ -1213,14 +1391,18 @@ function addMessage(role, content, options = {}) {
   }
   row.appendChild(shell);
   messagesBox.appendChild(row);
+  if (imageItems.length) void hydrateMedia(row);
   scrollToBottom(options.forceScroll !== false);
   return row;
 }
 
 function appendMessageElement(message, chat, index, extra = {}) {
   const role = message.role === "assistant" ? "assistant" : "user";
+  const storedImages = Array.isArray(message.images) ? message.images.filter((item) => item && (item.url || item.id)) : [];
   const imageUrl = typeof message.imageUrl === "string" ? message.imageUrl : "";
-  const imageAttached = !!message.imageAttached && !imageUrl;
+  const imageItems = storedImages.length ? storedImages : (imageUrl ? [{ id: message.imageId || "", url: imageUrl }] : []);
+  const userImage = message.userImage && typeof message.userImage === "object" ? message.userImage : null;
+  const imageAttached = !!message.imageAttached && !imageItems.length && !userImage;
   const isLastAssistant =
     role === "assistant" &&
     index === chat.messages.length - 1 &&
@@ -1230,10 +1412,12 @@ function appendMessageElement(message, chat, index, extra = {}) {
     error: isErrorMessage(message),
     stopped: message.stopped === true,
     plain: role === "user",
-    imageUrl,
-    imageOmitted: message.imageOmitted === true,
+    images: imageItems,
+    imageUrl: imageItems[0]?.url || "",
+    imageOmitted: message.imageOmitted === true && !imageItems.length,
     imagePrompt: message.imagePrompt || "",
-    userImageUrl: extra.liveUserImageUrl || "",
+    userImageUrl: extra.liveUserImageUrl || (userImage && userImage.url) || "",
+    userImageId: (userImage && userImage.id) || "",
     userImageNote: imageAttached ? (message.imageName || "Imazh i dërguar") : "",
     documentName: message.documentAttached ? (message.documentName || "dokument") : "",
     sources: Array.isArray(message.sources) ? message.sources : [],
@@ -1254,6 +1438,7 @@ function renderCurrentChat() {
     if (!message || typeof message.content !== "string") return;
     appendMessageElement(message, chat, index, { forceScroll: false });
   });
+  void hydrateMedia(messagesBox);
   scrollToBottom(true);
 }
 
@@ -1533,7 +1718,7 @@ async function sendMessage(text, attachedImage = null, attachedDocument = null) 
   });
 }
 
-async function sendImageRequest(prompt) {
+async function sendImageRequest(prompt, editImage = null) {
   const cleanPrompt = String(prompt || "").trim();
   if (busy || !cleanPrompt) return;
 
@@ -1546,38 +1731,86 @@ async function sendImageRequest(prompt) {
   if (!chat) chat = createChat(cleanPrompt);
 
   const userMessage = { role: "user", content: cleanPrompt };
+  if (editImage && editImage.dataUrl) {
+    const originalId = newMediaId();
+    await mediaPut(originalId, editImage.dataUrl);
+    userMessage.imageAttached = true;
+    userMessage.imageName = editImage.name || "image";
+    userMessage.userImage = { id: originalId, url: editImage.dataUrl, mime: editImage.mime || "" };
+  }
   chat.messages.push(userMessage);
   appendMessageElement(userMessage, chat, chat.messages.length - 1);
   saveChats();
   scrollToBottom(true);
 
-  await requestImageGeneration(chat, cleanPrompt);
+  await requestImageGeneration(chat, cleanPrompt, editImage ? "Po editoj imazhin..." : "Po gjeneroj imazhin...", { editImage });
 }
 
-async function requestImageGeneration(chat, prompt, loadingText = "Po gjeneroj imazhin...", size = "") {
+async function requestImageGeneration(chat, prompt, loadingText = "Po gjeneroj imazhin...", options = {}) {
   if (!chat) return;
   busy = true;
   syncSendState();
   const loadingRow = appendLoadingRow(loadingText);
   activeController = new AbortController();
   armRequestTimeout(IMAGE_REQUEST_TIMEOUT_MS);
+  const prefsImg = getImagePrefs();
+  const requestOptions = {
+    size: options.size || prefsImg.size,
+    quality: options.quality || prefsImg.quality,
+    format: options.format || prefsImg.format,
+    count: Number.isInteger(options.count) ? options.count : (options.editImage ? 1 : prefsImg.count),
+    editImage: options.editImage || null
+  };
+  if (requestOptions.editImage) requestOptions.count = Math.min(requestOptions.count, 4);
 
   try {
     if (!modelConfig) await loadModels();
     const precheck = precheckImageConfig();
     if (precheck) throw new Error(precheck);
-    const data = await callImageApi(prompt, size, activeController.signal);
+    const data = await callImageApi(prompt, requestOptions, activeController.signal);
     loadingRow.remove();
 
-    const caption = data.revisedPrompt || `Imazh i gjeneruar: ${prompt}`;
-    const message = { role: "assistant", content: caption, imageUrl: data.url, imagePrompt: prompt };
-    if (size) message.imageSize = size;
+    const savedImages = [];
+    for (const item of data.images) {
+      const id = newMediaId();
+      await mediaPut(id, item.url);
+      savedImages.push({
+        id,
+        url: item.url,
+        revisedPrompt: item.revisedPrompt || "",
+        format: data.format || requestOptions.format
+      });
+    }
+    if (!savedImages.length) throw new Error("Imazhi nuk u kthye nga serveri.");
+
+    const caption = data.revisedPrompt || (requestOptions.editImage ? `Imazh i editur: ${prompt}` : `Imazh i gjeneruar: ${prompt}`);
+    const message = {
+      role: "assistant",
+      content: caption,
+      images: savedImages,
+      imageUrl: savedImages[0].url,
+      imagePrompt: prompt,
+      imageSize: data.size || requestOptions.size,
+      imageQuality: data.quality || requestOptions.quality,
+      imageFormat: data.format || requestOptions.format
+    };
+    if (data.edited || requestOptions.editImage) message.edited = true;
     chat.messages.push(message);
     appendMessageElement(message, chat, chat.messages.length - 1);
-    addImageHistory({ prompt, url: data.url, size: size || "1024x1024", revisedPrompt: data.revisedPrompt || "" });
+    for (const img of savedImages) {
+      await addImageHistory({
+        prompt,
+        url: img.url,
+        size: message.imageSize,
+        quality: message.imageQuality,
+        format: img.format,
+        revisedPrompt: img.revisedPrompt,
+        id: img.id
+      });
+    }
     saveChats();
     scrollToBottom(true);
-    notifyIfHidden("Bio Chat", "Imazhi u gjenerua.");
+    notifyIfHidden("Bio Chat", requestOptions.editImage ? "Imazhi u editur." : "Imazhi u gjenerua.");
   } catch (error) {
     loadingRow.remove();
     const aborted = error?.name === "AbortError" || activeController?.signal?.aborted;
@@ -1585,7 +1818,7 @@ async function requestImageGeneration(chat, prompt, loadingText = "Po gjeneroj i
     const message = timedOut
       ? { role: "assistant", content: `Gabim: ${timeoutMessage()}`, error: true }
       : aborted
-        ? { role: "assistant", content: "Gjenerimi i imazhit u ndalua.", stopped: true }
+        ? { role: "assistant", content: requestOptions.editImage ? "Editimi i imazhit u ndalua." : "Gjenerimi i imazhit u ndalua.", stopped: true }
         : { role: "assistant", content: `Gabim: ${friendlyError(error)}`, error: true };
     chat.messages.push(message);
     appendMessageElement(message, chat, chat.messages.length - 1);
@@ -1602,7 +1835,7 @@ async function requestImageGeneration(chat, prompt, loadingText = "Po gjeneroj i
   }
 }
 
-function regenerateResponse() {
+async function regenerateResponse() {
   if (busy) return;
   const chat = getCurrentChat();
   if (!chat || !chat.messages.length) return;
@@ -1617,7 +1850,7 @@ function regenerateResponse() {
     showToast("Nuk ka mesazh përdoruesi për të rigjeneruar.", "info");
     return;
   }
-  if (prevUser.imageAttached) {
+  if (prevUser.imageAttached && !prevUser.userImage) {
     showToast("Imazhi origjinal nuk ruhet në historik, prandaj vizioni nuk mund të rigjenerohet. Dërgo foton përsëri.", "info", 4200);
     return;
   }
@@ -1627,11 +1860,26 @@ function regenerateResponse() {
   }
 
   stopSpeaking();
-  if (last.imageUrl) {
+  const hasImages = Array.isArray(last.images) && last.images.length > 0;
+  if (hasImages || last.imageUrl) {
     const prompt = prevUser.content || last.imagePrompt || "";
+    const opts = {
+      size: last.imageSize || "",
+      quality: last.imageQuality || "",
+      format: last.imageFormat || "",
+      count: hasImages ? last.images.length : 1
+    };
+    let editImage = null;
+    if (last.edited && prevUser.userImage) {
+      const url = prevUser.userImage.url || (prevUser.userImage.id ? await mediaGet(prevUser.userImage.id) : "");
+      if (url) {
+        editImage = { dataUrl: url, mime: prevUser.userImage.mime || "image/png", name: prevUser.imageName || "image" };
+        opts.count = 1;
+      }
+    }
     chat.messages.pop();
     renderCurrentChat();
-    requestImageGeneration(chat, prompt, "Po rigjeneroj imazhin...");
+    requestImageGeneration(chat, prompt, editImage ? "Po rigjeneroj editimin..." : "Po rigjeneroj imazhin...", { ...opts, editImage });
     return;
   }
 
@@ -1643,10 +1891,21 @@ function regenerateResponse() {
 
 /* ---------- IMAGE API + STUDIO ---------- */
 
-async function callImageApi(prompt, size, signal) {
+async function callImageApi(prompt, options = {}, signal) {
+  const opts = typeof options === "string" ? { size: options } : (options || {});
   const body = { prompt, mode: "image" };
-  if (size) body.size = size;
-  const response = await apiFetch("/api/image", {
+  if (opts.size) body.size = opts.size;
+  if (opts.quality) body.quality = opts.quality;
+  if (opts.format) body.format = opts.format;
+  if (opts.count) body.count = opts.count;
+  if (opts.outputCompression !== undefined) body.outputCompression = opts.outputCompression;
+  if (opts.background) body.background = opts.background;
+  let endpoint = "/api/image";
+  if (opts.image && opts.image.dataUrl) {
+    endpoint = "/api/image/edit";
+    body.image = { dataUrl: opts.image.dataUrl, mime: opts.image.mime || "", name: opts.image.name || "image" };
+  }
+  const response = await apiFetch(endpoint, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     signal,
@@ -1659,22 +1918,46 @@ async function callImageApi(prompt, size, signal) {
     throw new Error("Serveri nuk ktheu përgjigje të vlefshme.");
   }
   if (!response.ok) throw new Error(data.error || `Gabim serveri (${response.status}).`);
-  if (typeof data.url !== "string" || !data.url) {
+  const rawImages = Array.isArray(data.images) && data.images.length
+    ? data.images
+    : (typeof data.url === "string" && data.url ? [{ url: data.url, revisedPrompt: data.revisedPrompt || "" }] : []);
+  const images = rawImages
+    .filter((item) => item && typeof item.url === "string" && item.url)
+    .map((item) => ({
+      url: item.url,
+      revisedPrompt: typeof item.revisedPrompt === "string" ? item.revisedPrompt : ""
+    }));
+  if (!images.length) {
     throw new Error("Imazhi nuk u kthye nga serveri.");
   }
-  return { url: data.url, revisedPrompt: typeof data.revisedPrompt === "string" ? data.revisedPrompt : "" };
+  return {
+    images,
+    url: images[0].url,
+    revisedPrompt: images[0].revisedPrompt,
+    model: typeof data.model === "string" ? data.model : "",
+    size: typeof data.size === "string" ? data.size : (opts.size || ""),
+    quality: typeof data.quality === "string" ? data.quality : (opts.quality || ""),
+    format: typeof data.format === "string" ? data.format : (opts.format || "png"),
+    count: images.length,
+    edited: data.edited === true
+  };
 }
 
-function addImageHistory({ prompt, url, size, revisedPrompt }) {
+async function addImageHistory({ prompt, url, size, quality, format, revisedPrompt, id }) {
+  const mediaId = id || newMediaId();
+  const effectiveUrl = url || (id ? await mediaGet(id) : "");
+  if (effectiveUrl) await mediaPut(mediaId, effectiveUrl);
   const entry = {
-    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    id: mediaId,
     prompt: String(prompt || ""),
-    url,
+    url: effectiveUrl,
     size: size || "1024x1024",
+    quality: quality || "auto",
+    format: format || "png",
     revisedPrompt: revisedPrompt || "",
     createdAt: Date.now()
   };
-  imageHistory = [entry, ...imageHistory.filter((item) => !(item.url === url && item.prompt === entry.prompt))].slice(0, 12);
+  imageHistory = [entry, ...imageHistory.filter((item) => !(item.id === mediaId || (item.url && url && item.url === url && item.prompt === entry.prompt)))].slice(0, 12);
 
   let persisted = saveImageHistory();
   while (!persisted && imageHistory.length > 1) {
@@ -1814,18 +2097,31 @@ function updateStudioResult() {
   const result = studio.result;
   const card = document.createElement("div");
   card.className = "studio-result-card";
+  const items = Array.isArray(result.images) && result.images.length
+    ? result.images
+    : ((result.url || result.id) ? [{ id: result.id || "", url: result.url || "" }] : []);
 
-  const img = document.createElement("img");
-  img.src = result.url;
-  img.alt = result.prompt || "Imazh i gjeneruar";
-  img.className = "studio-image";
-  img.addEventListener("error", () => {
-    if (!studio || studio.result !== result) return;
-    studio.result = null;
-    studio.error = "Imazhi i gjeneruar nuk mund të shfaqet. Provo ta gjenerosh përsëri.";
-    updateStudioResult();
+  const gallery = document.createElement("div");
+  gallery.className = "studio-result-images";
+  items.forEach((item) => {
+    const img = document.createElement("img");
+    if (item.url) img.src = item.url;
+    if (item.id) {
+      img.setAttribute("data-media-id", item.id);
+      if (!item.url) img.setAttribute("data-media-pending", "1");
+    }
+    img.alt = result.prompt || "Imazh i gjeneruar";
+    img.className = "studio-image";
+    img.addEventListener("error", () => {
+      if (!studio || studio.result !== result) return;
+      studio.result = null;
+      studio.error = "Imazhi i gjeneruar nuk mund të shfaqet. Provo ta gjenerosh përsëri.";
+      updateStudioResult();
+    });
+    gallery.appendChild(img);
   });
-  card.appendChild(img);
+  card.appendChild(gallery);
+  void hydrateMedia(gallery);
 
   const meta = document.createElement("div");
   meta.className = "studio-result-meta";
@@ -1844,15 +2140,21 @@ function updateStudioResult() {
 
   const actions = document.createElement("div");
   actions.className = "studio-result-actions";
-  actions.appendChild(
-    createActionButton({
-      label: "Shkarko",
-      iconSvg: ICONS.download,
-      title: "Shkarko imazhin",
-      className: "studio-action",
-      onClick: () => downloadImage(result.url, `${sanitizeFilename(result.prompt || "biochat-image")}.png`)
-    })
-  );
+  items.forEach((item, index) => {
+    const suffix = items.length > 1 ? ` ${index + 1}` : "";
+    actions.appendChild(
+      createActionButton({
+        label: `Shkarko${suffix}`,
+        iconSvg: ICONS.download,
+        title: "Shkarko imazhin",
+        className: "studio-action",
+        onClick: async () => {
+          const url = item.url || (item.id ? await mediaGet(item.id) : "");
+          if (url) downloadImage(url, `${sanitizeFilename(result.prompt || "biochat-image")}${items.length > 1 ? `-${index + 1}` : ""}.png`);
+        }
+      })
+    );
+  });
   actions.appendChild(
     createActionButton({
       label: "Gjenero përsëri",
@@ -1903,15 +2205,22 @@ function renderStudioHistory() {
     thumb.title = entry.prompt || "Imazh i gjeneruar";
     thumb.setAttribute("aria-label", `Shfaq imazhin: ${entry.prompt || "imazh"}`);
     const img = document.createElement("img");
-    img.src = entry.url;
+    if (entry.url) img.src = entry.url;
+    if (entry.id) {
+      img.setAttribute("data-media-id", entry.id);
+      if (!entry.url) img.setAttribute("data-media-pending", "1");
+    }
     img.alt = entry.prompt || "Imazh i historikut";
     img.loading = "lazy";
     thumb.appendChild(img);
-    thumb.onclick = () => {
+    thumb.onclick = async () => {
+      if (!studio) return;
+      const url = entry.url || (entry.id ? await mediaGet(entry.id) : "");
       if (!studio) return;
       studio.result = {
         prompt: entry.prompt || "",
-        url: entry.url,
+        images: [{ id: entry.id || "", url }],
+        url,
         revisedPrompt: entry.revisedPrompt || "",
         size: entry.size || "1024x1024"
       };
@@ -1935,22 +2244,31 @@ function renderStudioHistory() {
     download.title = "Shkarko imazhin";
     download.setAttribute("aria-label", "Shkarko imazhin");
     download.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5"/><path d="M5 21h14"/></svg>';
-    download.onclick = (event) => {
+    download.onclick = async (event) => {
       event.stopPropagation();
-      downloadImage(entry.url, `${sanitizeFilename(entry.prompt || "biochat-image")}.png`);
+      const url = entry.url || (entry.id ? await mediaGet(entry.id) : "");
+      if (url) downloadImage(url, `${sanitizeFilename(entry.prompt || "biochat-image")}.png`);
     };
 
     item.append(thumb, prompt, download);
     container.appendChild(item);
   });
+  void hydrateMedia(container);
 }
 
 async function studioGenerate(promptOverride, sizeOverride) {
   if (!studio || studio.generating) return;
   const promptEl = document.getElementById("studio-prompt");
   const sizeEl = document.getElementById("studio-size");
+  const qualityEl = document.getElementById("studio-quality");
+  const formatEl = document.getElementById("studio-format");
+  const countEl = document.getElementById("studio-count");
+  const prefsImg = getImagePrefs();
   const prompt = String(promptOverride !== undefined ? promptOverride : promptEl?.value || "").trim();
-  const size = String(sizeOverride !== undefined ? sizeOverride : sizeEl?.value || "1024x1024");
+  const size = String(sizeOverride !== undefined ? sizeOverride : sizeEl?.value || prefsImg.size);
+  const quality = String(qualityEl?.value || prefsImg.quality);
+  const format = String(formatEl?.value || prefsImg.format);
+  const count = Number(countEl?.value || prefsImg.count) || 1;
 
   if (!prompt) {
     studio.error = "Shkruaj një përshkrim për imazhin.";
@@ -1966,6 +2284,9 @@ async function studioGenerate(promptOverride, sizeOverride) {
 
   studio.prompt = prompt;
   studio.size = size;
+  studio.quality = quality;
+  studio.format = format;
+  studio.count = count;
   studio.error = "";
   studio.generating = true;
   if (promptEl) promptEl.value = prompt;
@@ -1984,12 +2305,38 @@ async function studioGenerate(promptOverride, sizeOverride) {
     if (!modelConfig) await loadModels();
     const precheck = precheckImageConfig();
     if (precheck) throw new Error(precheck);
-    const data = await callImageApi(prompt, size, controller.signal);
+    const data = await callImageApi(prompt, { size, quality, format, count }, controller.signal);
     if (!studio || studio.abort !== controller) return;
-    studio.result = { prompt, url: data.url, revisedPrompt: data.revisedPrompt, size };
+    const savedImages = [];
+    for (const item of data.images) {
+      const id = newMediaId();
+      await mediaPut(id, item.url);
+      savedImages.push({ id, url: item.url, revisedPrompt: item.revisedPrompt || "", format: data.format || format });
+    }
+    if (!savedImages.length) throw new Error("Imazhi nuk u kthye nga serveri.");
+    studio.result = {
+      prompt,
+      images: savedImages,
+      url: savedImages[0].url,
+      revisedPrompt: data.revisedPrompt || "",
+      size: data.size || size,
+      quality: data.quality || quality,
+      format: data.format || format,
+      count: savedImages.length
+    };
     studio.generating = false;
     studio.abort = null;
-    addImageHistory({ prompt, url: data.url, size, revisedPrompt: data.revisedPrompt });
+    for (const img of savedImages) {
+      await addImageHistory({
+        prompt,
+        url: img.url,
+        size: studio.result.size,
+        quality: studio.result.quality,
+        format: img.format,
+        revisedPrompt: img.revisedPrompt,
+        id: img.id
+      });
+    }
     updateStudioResult();
     renderStudioHistory();
     showToast("Imazhi u gjenerua.", "success");
@@ -2031,7 +2378,39 @@ function openImageStudio(promptPreset = "") {
             <option value="1024x1024">1:1 — Katror (1024×1024)</option>
             <option value="1024x1536">2:3 — Portret (1024×1536)</option>
             <option value="1536x1024">3:2 — Panoramik (1536×1024)</option>
+            <option value="2048x2048">1:1 — Katror 2K (2048×2048)</option>
+            <option value="2048x1152">16:9 — Panoramik 2K (2048×1152)</option>
+            <option value="3840x2160">16:9 — 4K (3840×2160)</option>
+            <option value="2160x3840">9:16 — 4K Portret (2160×3840)</option>
             <option value="auto">Auto</option>
+          </select>
+        </label>
+        <label class="studio-size-wrap" for="studio-quality">
+          <span>Cilësia</span>
+          <select id="studio-quality">
+            <option value="auto">Auto</option>
+            <option value="low">Low</option>
+            <option value="medium">Medium</option>
+            <option value="high">High</option>
+            <option value="xhigh">XHigh</option>
+            <option value="max">Max</option>
+          </select>
+        </label>
+        <label class="studio-size-wrap" for="studio-format">
+          <span>Formati</span>
+          <select id="studio-format">
+            <option value="png">PNG</option>
+            <option value="jpeg">JPEG</option>
+            <option value="webp">WebP</option>
+          </select>
+        </label>
+        <label class="studio-size-wrap" for="studio-count">
+          <span>Numri i imazheve</span>
+          <select id="studio-count">
+            <option value="1">1</option>
+            <option value="2">2</option>
+            <option value="3">3</option>
+            <option value="4">4</option>
           </select>
         </label>
         <button type="button" class="studio-generate" id="studio-generate">
@@ -2052,12 +2431,16 @@ function openImageStudio(promptPreset = "") {
     </div>
   `;
 
+  const prefsImg = getImagePrefs();
   const instance = {
     generating: false,
     result: null,
     error: "",
     prompt: preset,
-    size: "1024x1024",
+    size: prefsImg.size,
+    quality: prefsImg.quality,
+    format: prefsImg.format,
+    count: prefsImg.count,
     abort: null
   };
   studio = instance;
@@ -2066,9 +2449,12 @@ function openImageStudio(promptPreset = "") {
     const latest = imageHistory[0];
     instance.result = {
       prompt: latest.prompt || "",
-      url: latest.url,
+      images: [{ id: latest.id || "", url: latest.url || "" }],
+      url: latest.url || "",
       revisedPrompt: latest.revisedPrompt || "",
-      size: latest.size || "1024x1024"
+      size: latest.size || "1024x1024",
+      quality: latest.quality || "auto",
+      format: latest.format || "png"
     };
   }
 
@@ -2087,10 +2473,27 @@ function openImageStudio(promptPreset = "") {
 
   const promptEl = document.getElementById("studio-prompt");
   const sizeEl = document.getElementById("studio-size");
+  const qualityEl = document.getElementById("studio-quality");
+  const formatEl = document.getElementById("studio-format");
+  const countEl = document.getElementById("studio-count");
+  const caps = getImageCaps();
   if (promptEl) promptEl.value = preset || instance.result?.prompt || "";
   if (sizeEl && instance.result && Array.from(sizeEl.options).some((option) => option.value === instance.result.size)) {
     sizeEl.value = instance.result.size;
+  } else if (sizeEl) {
+    sizeEl.value = instance.size;
   }
+  if (qualityEl) qualityEl.value = instance.quality;
+  if (formatEl) formatEl.value = instance.format;
+  if (countEl) countEl.value = String(instance.count);
+  if (sizeEl) Array.from(sizeEl.options).forEach((option) => { if (!caps.sizes.includes(option.value)) { option.hidden = true; option.disabled = true; } });
+  if (qualityEl) Array.from(qualityEl.options).forEach((option) => { if (!caps.qualities.includes(option.value)) { option.hidden = true; option.disabled = true; } });
+  if (formatEl) Array.from(formatEl.options).forEach((option) => { if (!caps.formats.includes(option.value)) { option.hidden = true; option.disabled = true; } });
+  if (countEl) Array.from(countEl.options).forEach((option) => { const n = Number(option.value); if (!Number.isInteger(n) || n > caps.maxCount) { option.hidden = true; option.disabled = true; } });
+  sizeEl?.addEventListener("change", () => { instance.size = sizeEl.value; saveImagePref("minechat_image_size", sizeEl.value); });
+  qualityEl?.addEventListener("change", () => { instance.quality = qualityEl.value; saveImagePref("minechat_image_quality", qualityEl.value); });
+  formatEl?.addEventListener("change", () => { instance.format = formatEl.value; saveImagePref("minechat_image_format", formatEl.value); });
+  countEl?.addEventListener("change", () => { instance.count = Number(countEl.value) || 1; saveImagePref("minechat_image_count", instance.count); });
 
   const generateButton = document.getElementById("studio-generate");
   if (generateButton) generateButton.addEventListener("click", () => studioGenerate());
@@ -2890,6 +3293,59 @@ function setPendingImage(image) {
 
 function clearPendingImage() {
   setPendingImage(null);
+}
+
+const DEFAULT_IMAGE_SIZES = ["auto", "1024x1024", "1536x1024", "1024x1536", "2048x2048", "2048x1152", "3840x2160", "2160x3840"];
+const DEFAULT_IMAGE_QUALITIES = ["auto", "low", "medium", "high", "xhigh", "max"];
+const DEFAULT_IMAGE_FORMATS = ["png", "jpeg", "webp"];
+
+function readImagePref(key, fallback) {
+  try {
+    const value = localStorage.getItem(key);
+    return value === null ? fallback : value;
+  } catch {
+    return fallback;
+  }
+}
+function saveImagePref(key, value) {
+  try { localStorage.setItem(key, String(value)); } catch {}
+}
+function getImageCaps() {
+  const caps = modelConfig && modelConfig.image && typeof modelConfig.image === "object" ? modelConfig.image : {};
+  return {
+    sizes: Array.isArray(caps.sizes) && caps.sizes.length ? caps.sizes : DEFAULT_IMAGE_SIZES,
+    qualities: Array.isArray(caps.qualities) && caps.qualities.length ? caps.qualities : DEFAULT_IMAGE_QUALITIES,
+    formats: Array.isArray(caps.formats) && caps.formats.length ? caps.formats : DEFAULT_IMAGE_FORMATS,
+    maxCount: Number.isInteger(caps.maxCount) && caps.maxCount > 0 ? caps.maxCount : 4
+  };
+}
+function getImagePrefs() {
+  const caps = getImageCaps();
+  let size = readImagePref("minechat_image_size", "1024x1024");
+  if (!caps.sizes.includes(size)) size = "1024x1024";
+  let quality = readImagePref("minechat_image_quality", "auto");
+  if (!caps.qualities.includes(quality)) quality = "auto";
+  let format = readImagePref("minechat_image_format", "png");
+  if (!caps.formats.includes(format)) format = "png";
+  let count = Number(readImagePref("minechat_image_count", "1"));
+  if (!Number.isInteger(count) || count < 1 || count > caps.maxCount) count = 1;
+  return { size, quality, format, count };
+}
+
+async function beginImageEdit(item) {
+  if (!item) return;
+  const url = item.url || (item.id ? await mediaGet(item.id) : "");
+  if (!url) {
+    showToast("Imazhi nuk u gjet për editim.", "error", 3200);
+    return;
+  }
+  const mimeMatch = String(url).match(/^data:(image\/[a-z0-9.+-]+)[;,]/i);
+  const mime = mimeMatch ? mimeMatch[1].toLowerCase() : "image/png";
+  const ext = mime === "image/jpeg" ? "jpg" : mime === "image/webp" ? "webp" : "png";
+  setPendingImage({ dataUrl: url, mime, name: `edit-${Date.now()}.${ext}` });
+  setImageMode(true);
+  input.focus();
+  showToast("Imazhi u vendos për editim. Shkruaj çfarë të ndryshohet dhe dërgo.", "info", 3600);
 }
 
 function resolveImageMime(file) {
@@ -4668,7 +5124,9 @@ async function deleteLocalAccountData() {
     return;
   }
   const wasSignedIn = !!authSession.user;
+  const clearedScope = dataScope || "guest";
   SCOPED_DATA_KEYS.forEach((key) => scopedRemove(key));
+  await clearScopedMedia(clearedScope);
 
   if (wasSignedIn) {
     try {
@@ -4686,6 +5144,8 @@ async function deleteLocalAccountData() {
   projects = [];
   memories = [];
   imageHistory = [];
+  saveImageHistory();
+  await clearScopedMedia("guest");
   currentChat = null;
   activeProjectId = null;
   customInstructions = "";
@@ -5148,7 +5608,7 @@ function submitComposer() {
   closeAttachmentMenu();
 
   const imagePrefix = /^\/image\s+/i;
-  const wantsImageGeneration = !attachedImage && !attachedDocument && (imageMode || imagePrefix.test(raw));
+  const wantsImageGeneration = !attachedDocument && (imageMode || imagePrefix.test(raw));
   const text = wantsImageGeneration ? raw.replace(imagePrefix, "").trim() : raw;
 
   if (wantsImageGeneration && !text) {
@@ -5160,7 +5620,7 @@ function submitComposer() {
   clearPendingImage();
   if (attachedDocument) clearPendingDocument();
 
-  if (wantsImageGeneration) sendImageRequest(text);
+  if (wantsImageGeneration) sendImageRequest(text, attachedImage || null);
   else sendMessage(text, attachedImage, attachedDocument);
   return true;
 }

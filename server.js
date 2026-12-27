@@ -87,6 +87,7 @@ function normalizeHost(value) {
 
 const CANONICAL_PUBLIC_HOST = normalizeHost(CANONICAL_PUBLIC_ORIGIN);
 const CONFIGURED_PUBLIC_HOST = normalizeHost(PUBLIC_ORIGIN || DEFAULT_PUBLIC_ORIGIN);
+const DEFAULT_PUBLIC_HOST = normalizeHost(DEFAULT_PUBLIC_ORIGIN);
 const RENDER_EXTERNAL_HOST = normalizeHost(process.env.RENDER_EXTERNAL_HOSTNAME || process.env.RENDER_EXTERNAL_URL || "");
 const RAILWAY_PUBLIC_HOST = normalizeHost(process.env.RAILWAY_PUBLIC_DOMAIN || process.env.RAILWAY_STATIC_URL || "");
 
@@ -1197,6 +1198,10 @@ function isTrustedOAuthHost(host) {
   if (!host) return false;
   if (host === CANONICAL_PUBLIC_HOST || host === `www.${CANONICAL_PUBLIC_HOST}`) return true;
   if (CONFIGURED_PUBLIC_HOST && host === CONFIGURED_PUBLIC_HOST) return true;
+  // Keep the Railway service hostname trusted after switching PUBLIC_ORIGIN to the
+  // custom domain, so existing APK installs / old links keep their OAuth callback on
+  // the host where the state cookie was set (the Railway URL).
+  if (DEFAULT_PUBLIC_HOST && host === DEFAULT_PUBLIC_HOST) return true;
   if (RENDER_EXTERNAL_HOST && host === RENDER_EXTERNAL_HOST) return true;
   if (RAILWAY_PUBLIC_HOST && host === RAILWAY_PUBLIC_HOST) return true;
   // Keep the existing Render service URL working even if RENDER_EXTERNAL_HOSTNAME is absent.
